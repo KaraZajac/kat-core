@@ -67,11 +67,11 @@ pub fn burst_captures(b: &Burst, session: u64, sample_rate: f64) -> Vec<Capture>
     }
     .checked();
     let mut out = Vec::new();
-    for (pairs, rf) in [(&b.am, RfModulation::AM), (&b.fm, RfModulation::FM)] {
+    for (pairs, rf, lead_us) in [(&b.am, RfModulation::AM, b.am_lead_us), (&b.fm, RfModulation::FM, b.fm_lead_us)] {
         if let Some(p) = pairs {
             let mut capture = Capture::from_pairs_with_rf(0, b.frequency, stored(p), Some(rf));
             let length: u64 = p.iter().map(|x| u64::from(x.duration_us)).sum();
-            capture.on_air = Some(OnAir { session, start_us, end_us: start_us + length });
+            capture.on_air = Some(OnAir { session, start_us, end_us: start_us + length, signal_us: start_us + u64::from(lead_us) });
             capture.measured = measured;
             // The burst's raw IQ, so the exact signal is kept with the capture (saved in the .fob).
             capture.iq = b.iq.clone();

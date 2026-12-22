@@ -21,6 +21,13 @@ All notable changes to kat-core are documented here. What changed before it was 
 ### Changed
 
 - `spectrum::spectrogram` can leave out the spike a receiver has in the middle of its band.
+- `capture::OnAir::signal_us`, and `am_lead_us` and `fm_lead_us` of the pipeline's `Burst`: where in a burst the
+  signal begins.
+
+### Fixed
+
+- `recording`: the pulses of an IQ recording were placed up to a millisecond early, by the silence before a burst.
+  They are within 40 µs of where they were sent.
 
 ## [1.0.0] - 2026-12-22
 

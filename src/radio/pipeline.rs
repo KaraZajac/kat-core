@@ -188,6 +188,9 @@ pub struct Burst {
     pub start_sample: u64,
     /// Input sample index just past the stretch the burst was cut from.
     pub end_sample: u64,
+    /// From `start_sample` to the first high pulse of the AM and of the FM pairs (µs).
+    pub am_lead_us: u32,
+    pub fm_lead_us: u32,
     /// Length from the first to the last carrier-present block (µs).
     pub duration_us: u64,
     /// Carrier level over the noise floor (dB, in the channel).
@@ -1420,6 +1423,8 @@ impl RxPipeline {
             fm: s.fm,
             start_sample: region_start * self.wide_decim as u64,
             end_sample: region_end * self.wide_decim as u64,
+            am_lead_us: s.am_lead_us,
+            fm_lead_us: s.fm_lead_us,
             duration_us: ((b.last_present_end - b.first_present) as f64 * 1e6 / self.fs_w) as u64,
             snr_db: s.snr_db,
             offset_hz: (carrier - self.target_w() + s.offset_hz as f64) as f32,
@@ -1492,6 +1497,9 @@ impl RxPipeline {
 struct SliceOut {
     am: Option<Vec<LevelDuration>>,
     fm: Option<Vec<LevelDuration>>,
+    /// From the region's start to the first high of each.
+    am_lead_us: u32,
+    fm_lead_us: u32,
     snr_db: f32,
     /// Carrier (OOK) or FSK centre in the channel (Hz).
     offset_hz: f32,
@@ -1612,7 +1620,10 @@ fn slice_burst(
         (Some(f), Some(_)) => last_long_level(f.init, &f.edges, z.len(), FRAME_GAP_US / to_us, true),
         _ => last_long_level(am.init, &am.edges, z.len(), FRAME_GAP_US / to_us, false),
     };
+    let lead_us = |init: bool, edges: &[f64]| if init { 0 } else { edges.first().map_or(0, |e| (e * to_us).round() as u32) };
     Some(SliceOut {
+        am_lead_us: lead_us(am.init, &am.edges),
+        fm_lead_us: fm.as_ref().map_or(0, |f| lead_us(f.init, &f.edges)),
         am: am_out,
         deviation_hz: tones.filter(|_| fm_pairs.is_some()).map(|(lo, hi)| (hi - lo) / 2.0),
         fm: fm_pairs,

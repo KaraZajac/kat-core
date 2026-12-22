@@ -212,6 +212,9 @@ pub struct OnAir {
     pub start_us: u64,
     /// End of the last pulse.
     pub end_us: u64,
+    /// Where the signal begins: after `start_us` by the silence the pulses start with. That silence can be
+    /// given longer than it was on the air here (since the burst before), so its length does not say it.
+    pub signal_us: u64,
 }
 
 /// Modulation type used by protocol (encoding: PWM vs Manchester)

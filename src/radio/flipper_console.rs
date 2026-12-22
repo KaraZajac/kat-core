@@ -781,9 +781,10 @@ impl RxStream {
             .map(|(p, _)| StoredLevelDuration { level: p.level, duration_us: p.duration_us })
             .collect();
         let start_us = self.pulses[a].1;
+        let silence = Some(self.pulses[a].0).filter(|p| !p.level).map_or(0, |p| u64::from(p.duration_us));
         let end_us = self.pulses[b].1 + u64::from(self.pulses[b].0.duration_us);
         let mut capture = Capture::from_pairs_with_rf(0, self.frequency, pairs, Some(self.rf));
-        capture.on_air = Some(OnAir { session: self.session, start_us, end_us });
+        capture.on_air = Some(OnAir { session: self.session, start_us, end_us, signal_us: start_us + silence });
         (self.sink)(capture);
     }
 

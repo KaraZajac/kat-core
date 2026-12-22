@@ -147,14 +147,23 @@ pub struct Burst {
     pub path: Option<RfModulation>,
 }
 
+/// The pulses of a burst on one path, and where the signal in them begins on the time line, after the silence
+/// they start with (µs; None: it is not known).
+#[derive(Clone, Copy)]
+struct OnePath<'a> {
+    pulses: &'a [LevelDuration],
+    signal_us: Option<u64>,
+}
+
 /// One burst as a receiver heard it: its pulses on the AM and the FM path, and what was measured.
 struct Heard<'a> {
     start_us: u64,
-    duration_us: u64,
+    /// How long the signal is; None: as long as its pulses.
+    duration_us: Option<u64>,
     /// What the receiver was tuned to.
     frequency: u32,
-    am: Option<&'a [LevelDuration]>,
-    fm: Option<&'a [LevelDuration]>,
+    am: Option<OnePath<'a>>,
+    fm: Option<OnePath<'a>>,
     snr_db: Option<f32>,
     offset_hz: Option<f32>,
     deviation_hz: Option<f32>,
@@ -366,12 +375,16 @@ pub fn unreadable(e: std::io::Error) -> String {
 
 impl<'a> Heard<'a> {
     fn from_rx(b: &'a RxBurst, rate: f64) -> Self {
+        let start_us = (b.start_sample as f64 / rate * 1e6) as u64;
+        let path = |pulses: &'a Option<Vec<LevelDuration>>, lead_us: u32| {
+            pulses.as_deref().map(|pulses| OnePath { pulses, signal_us: Some(start_us + u64::from(lead_us)) })
+        };
         Self {
-            start_us: (b.start_sample as f64 / rate * 1e6) as u64,
-            duration_us: b.duration_us,
+            start_us,
+            duration_us: Some(b.duration_us),
             frequency: b.frequency,
-            am: b.am.as_deref(),
-            fm: b.fm.as_deref(),
+            am: path(&b.am, b.am_lead_us),
+            fm: path(&b.fm, b.fm_lead_us),
             snr_db: Some(b.snr_db),
             offset_hz: Some(b.offset_hz),
             deviation_hz: b.deviation_hz,
@@ -437,16 +450,17 @@ impl LiveRecording {
             c.filter(|_| only.is_none_or(|o| o == path))
                 .map(|c| c.raw_pairs.iter().map(|p| LevelDuration::new(p.level, p.duration_us)).collect::<Vec<_>>())
         };
+        let signal_us = |c: Option<&Capture>| c.and_then(|c| c.on_air).map(|o| base_us + o.signal_us);
+        let (am_us, fm_us) = (signal_us(am), signal_us(fm));
         let (am, fm) = (pulses(am, RfModulation::AM), pulses(fm, RfModulation::FM));
-        let on_air = either.on_air.map_or((0, 0), |o| (o.start_us, o.end_us));
         let measured = either.measured;
         let heard = Heard {
             // Without a clock, right after what came before.
-            start_us: if either.on_air.is_some() { base_us + on_air.0 } else { self.rec.length_us() },
-            duration_us: measured.map_or(on_air.1 - on_air.0, |m| m.burst_us),
+            start_us: either.on_air.map_or(self.rec.length_us(), |o| base_us + o.start_us),
+            duration_us: measured.map(|m| m.burst_us),
             frequency: either.frequency,
-            am: am.as_deref(),
-            fm: fm.as_deref(),
+            am: am.as_deref().map(|pulses| OnePath { pulses, signal_us: am_us }),
+            fm: fm.as_deref().map(|pulses| OnePath { pulses, signal_us: fm_us }),
             snr_db: measured.map(|m| m.snr_db),
             offset_hz: measured.map(|m| m.offset_hz),
             deviation_hz: measured.and_then(|m| m.deviation_hz),
@@ -633,19 +647,27 @@ impl Recording {
 
     /// Put a received burst on the time line, and the frames read in it (their places are returned).
     fn add_burst(&mut self, reg: &mut ProtocolRegistry, b: &Heard) -> Vec<usize> {
-        let start = b.start_us;
-        let mut best: Option<(RfModulation, &[LevelDuration], Vec<protocols::LocatedDecode>)> = None;
+        let mut best: Option<(RfModulation, OnePath, Vec<protocols::LocatedDecode>)> = None;
         // FM first: a 2-FSK burst's AM path is its receiver's ripple.
-        for (path, pulses) in [(RfModulation::FM, b.fm), (RfModulation::AM, b.am)] {
-            let Some(pulses) = pulses else { continue };
-            let found = reg.process_signal_stream_path_located(pulses, b.frequency, Some(path));
+        for (path, read) in [(RfModulation::FM, b.fm), (RfModulation::AM, b.am)] {
+            let Some(read) = read else { continue };
+            let found = reg.process_signal_stream_path_located(read.pulses, b.frequency, Some(path));
             if best.as_ref().is_none_or(|(_, _, f)| f.is_empty() && !found.is_empty()) {
-                best = Some((path, pulses, found));
+                best = Some((path, read, found));
             }
         }
+        // The silence around the burst comes with it; its place on the time line is known already.
+        let around = |p: &LevelDuration| !p.level && p.duration_us > AROUND_US;
+        let signal_us = best.as_ref().and_then(|(_, read, _)| read.signal_us);
+        let start = signal_us.unwrap_or(b.start_us);
+        let long = best.as_ref().map_or(0, |(_, read, _)| {
+            let all: u64 = read.pulses.iter().map(|p| u64::from(p.duration_us)).sum();
+            let ends = [read.pulses.first(), read.pulses.last()];
+            all - ends.into_iter().flatten().filter(|p| !p.level).map(|p| u64::from(p.duration_us)).sum::<u64>().min(all)
+        });
         self.bursts.push(Burst {
             start_us: start,
-            end_us: start + b.duration_us,
+            end_us: start + b.duration_us.unwrap_or(long),
             frame: None,
             snr_db: b.snr_db,
             carrier_hz: b.offset_hz.map(|o| (f64::from(b.frequency) + f64::from(o)).round() as u32),
@@ -653,19 +675,20 @@ impl Recording {
             path: best.as_ref().map(|b| b.0),
         });
         let burst = self.bursts.len() - 1;
-        let Some((path, pulses, found)) = best else { return Vec::new() };
+        let Some((path, OnePath { pulses, .. }, found)) = best else { return Vec::new() };
         self.modulation.get_or_insert(path);
         self.silence_until(start);
-        // The silence around the burst comes with it; its place on the time line is known already.
-        let around = |p: &LevelDuration| !p.level && p.duration_us > AROUND_US;
-        let lead = usize::from(pulses.first().is_some_and(around));
+        let lead = usize::from(pulses.first().is_some_and(|p| around(p) || signal_us.is_some() && !p.level));
         let tail = pulses.len().saturating_sub(1).max(lead);
         // Neighbours of one level become one pulse here; `place` says where each one went.
         let mut place = Vec::with_capacity(pulses.len() + 1);
         for (i, p) in pulses.iter().enumerate() {
             let before = self.pulses.len();
-            let short = (i < lead || i >= tail) && around(p);
-            self.push(if short { LevelDuration::new(false, if i < lead { 0 } else { AROUND_US }) } else { *p });
+            self.push(match i {
+                _ if i < lead => LevelDuration::new(false, 0),
+                _ if i >= tail && around(p) => LevelDuration::new(false, AROUND_US),
+                _ => *p,
+            });
             place.push(if self.pulses.len() > before { before } else { before.saturating_sub(1) });
         }
         place.push(self.pulses.len());
@@ -991,8 +1014,17 @@ mod tests {
         let total: u64 = wave.iter().map(|w| u64::from(w.1)).sum();
         assert!(matches!(&r.kind, Kind::Iq(i) if i.sample_rate == 250_000 && i.samples == bytes.len() as u64 / 2));
         assert!(r.length_us().abs_diff(total) < 100, "{} for {total}", r.length_us());
-        assert!(!r.bursts.is_empty() && r.bursts[0].start_us.abs_diff(200_000) < 10_000, "{:?}", r.bursts);
-        assert!(r.pulses.iter().filter(|p| p.level).count() >= 24);
+        // Every pulse is where it was sent, and the burst begins with the first.
+        let mut at = 0;
+        let mut sent = Vec::new();
+        for (on, us) in &wave {
+            sent.extend(on.then_some(at));
+            at += u64::from(*us);
+        }
+        let heard: Vec<u64> = (0..r.pulses.len()).filter(|&i| r.pulses[i].level).map(|i| r.starts[i]).collect();
+        assert_eq!(heard.len(), sent.len());
+        assert!(heard.iter().zip(&sent).all(|(a, b)| a.abs_diff(*b) < 40), "{heard:?} for {sent:?}");
+        assert_eq!(r.bursts[0].start_us, heard[0]);
         assert!(r.starts.windows(2).all(|w| w[0] < w[1]));
         assert!(matches!(&r.kind, Kind::Iq(i) if i.centre_stated && i.rate_stated));
     }
@@ -1030,7 +1062,7 @@ mod tests {
             let pairs = burst(i);
             let long: u64 = pairs.iter().map(|p| u64::from(p.duration_us)).sum();
             let mut c = Capture::from_pairs_with_rf(0, 315_000_000, pairs, Some(path));
-            c.on_air = Some(OnAir { session, start_us, end_us: start_us + long });
+            c.on_air = Some(OnAir { session, start_us, end_us: start_us + long, signal_us: start_us });
             c.measured = Some(RfMeasurement { offset_hz: -20_000.0, snr_db: 30.0, deviation_hz: None, burst_us: long, both_paths: both });
             c
         };
