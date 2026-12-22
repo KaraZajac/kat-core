@@ -1,0 +1,2 @@
+# Text files use LF, in the repository and in the working tree: the tests compare whole files.
+* text=auto eol=lf
