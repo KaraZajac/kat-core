@@ -1079,7 +1079,7 @@ impl Default for FiatV1Decoder {
 /// [`FiatV1Decoder::resolve_saved_key`] no longer re-fits it. It returns the **same** key at its
 /// current epoch, so no brute force runs. The frame's own button is tried first (≈ 2^18 authenticator
 /// runs, ~0.2 s); `None` when no saved key fits at any epoch. See `docs/fiat_v1.md`.
-pub(crate) fn saved_key_any_epoch(uid: u32, button: u8, control: u16, hop: u32) -> Option<([u8; 6], u32)> {
+pub fn saved_key_any_epoch(uid: u32, button: u8, control: u16, hop: u32) -> Option<([u8; 6], u32)> {
     let keys = hitag2_keys::keys_for(uid, KeyOrder::FiatBcm);
     let buttons: Vec<u8> = std::iter::once(button).chain(BUTTONS.iter().copied().filter(|&b| b != button)).collect();
     keys.into_iter().find_map(|(key, _)| {
@@ -1092,7 +1092,7 @@ pub(crate) fn saved_key_any_epoch(uid: u32, button: u8, control: u16, hop: u32) 
 }
 
 /// Test support for other modules (the apps' transmit decisions).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl FiatV1Decoder {
     /// The decode of a variant-A frame signed with the first embedded key (`known`), or with a hop
     /// no key reproduces: a remote whose key KAT does not know.
@@ -1299,7 +1299,7 @@ mod tests {
         let plain = FiatV1Decoder::build_raw(0x12345678, BUTTON_CLOSE, 0x3FF, 0xDEADBEEF, 1);
         let own_key = [0x54, 0x31, 0x2E, 0x38, 0x4B, 0x41];
         let own_uid = 0x5EED_0F31;
-        hitag2_keys::tests::remember_for_test(own_uid, own_key);
+        hitag2_keys::remember_for_test(own_uid, own_key);
         let own_hop = hitag2::fiat_bcm_authenticator(own_uid, BUTTON_UNLOCK, 0x155, &own_key, 0);
         let own = FiatV1Decoder::build_raw(own_uid, BUTTON_UNLOCK, 0x155, own_hop, 2);
         for (name, raw, variant) in
@@ -1530,7 +1530,7 @@ mod tests {
             assert_eq!(FiatV1Decoder::resolve_key(&FiatV1Decoder::fields(&raw)), None);
             assert!(!FiatV1Decoder::has_key(&sig));
             assert!(crate::protocols::hitag2_replay_only("Fiat V1", &sig));
-            hitag2_keys::tests::remember_for_test(uid, stored);
+            hitag2_keys::remember_for_test(uid, stored);
             assert_eq!(FiatV1Decoder::resolve_key(&FiatV1Decoder::fields(&raw)), Some((fiat_key, 0)));
             assert!(FiatV1Decoder::has_key(&sig));
             assert!(!crate::protocols::hitag2_replay_only("Fiat V1", &sig));
@@ -1589,7 +1589,7 @@ mod tests {
         assert_eq!(FiatV1Decoder::nissan_key_of(&sig), None);
 
         remote_tags::remember_for_test(uid, Some(remote_tags::RemoteTag::Nissan));
-        hitag2_keys::tests::remember_for_test(uid, std_key); // Hell saves the standard order
+        hitag2_keys::remember_for_test(uid, std_key); // Hell saves the standard order
         assert_eq!(FiatV1Decoder::nissan_key_of(&sig), Some(std_key));
         assert!(FiatV1Decoder::has_key(&sig));
         // The detail panel shows the standard-order key with no epoch and no "Fiat order" row.

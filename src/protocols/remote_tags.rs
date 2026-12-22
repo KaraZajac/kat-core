@@ -227,8 +227,8 @@ pub fn set_tag(config_dir: &Path, uid: u32, tag: Option<RemoteTag>) -> std::io::
 }
 
 /// Set the tag for the process only (no file), for tests.
-#[cfg(test)]
-pub(crate) fn remember_for_test(uid: u32, tag: Option<RemoteTag>) {
+#[cfg(any(test, feature = "testing"))]
+pub fn remember_for_test(uid: u32, tag: Option<RemoteTag>) {
     remember(uid, tag);
 }
 

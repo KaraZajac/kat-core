@@ -1384,7 +1384,7 @@ mod tests {
             assert!(!RenaultV1Decoder::has_key(&sig));
             assert_eq!(RenaultV1Decoder::tx_payload(&raw, 0x01).0, raw, "replay");
             assert!(crate::protocols::hitag2_replay_only("Renault V1", &sig));
-            hitag2_keys::tests::remember_for_test(uid, stored);
+            hitag2_keys::remember_for_test(uid, stored);
             assert!(RenaultV1Decoder::has_key(&sig));
             assert!(!crate::protocols::hitag2_replay_only("Renault V1", &sig));
             assert_eq!(RenaultV1Decoder::saved_key(&raw), Some((key, 0)));

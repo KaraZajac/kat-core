@@ -746,23 +746,6 @@ mod tests {
         }
     }
 
-    /// `docs/transmit.md` documents every FM and AM/FM protocol with the presets KAT uses.
-    #[test]
-    fn transmit_doc_lists_every_fsk_protocol() {
-        let Ok(doc) = std::fs::read_to_string("docs/transmit.md") else {
-            eprintln!("Skip: docs/transmit.md not found (run from crate root)");
-            return;
-        };
-        for info in ALL.iter().filter(|i| matches!(i.rf, Rf::FM | Rf::Both)) {
-            let row = doc
-                .lines()
-                .find(|l| l.starts_with(&format!("| {} |", info.name)))
-                .unwrap_or_else(|| panic!("docs/transmit.md: no row for {}", info.name));
-            let presets: Vec<&str> = info.presets.iter().map(|p| p.name).collect();
-            assert!(row.contains(&format!("| {} |", presets.join(" + "))), "{}: {row}", info.name);
-        }
-    }
-
     #[test]
     fn lookup_examples() {
         let name = |n: &str| lookup(n).map(|i| i.name);

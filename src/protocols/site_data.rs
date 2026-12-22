@@ -9,10 +9,10 @@
 //! key files in IMPORTS (`KIA/HYU V0` is Kia V0's), as loading a key file resolves it:
 //!
 //! ```text
-//! KAT_SITE_DATA=docs/data/protocols.json cargo test --bin kat site_data -- --ignored
+//! KAT_SITE_DATA=../KAT/docs/data/protocols.json cargo test site_data -- --ignored
 //! ```
 //!
-//! (`scripts/site_data.py` runs it and writes the list of captures beside it.) Run it on the tree
+//! (KAT's `scripts/site_data.py` runs it and writes the list of captures beside it.) Run it on the tree
 //! that is published.
 
 use super::{flipper_key, info, ProtocolRegistry, RTL433_PORTS};

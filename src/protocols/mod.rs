@@ -52,7 +52,7 @@ mod subaru_v1;
 mod subaru_v2;
 mod ford_v0;
 mod ford_v1;
-pub(crate) mod jlr;
+pub mod jlr;
 mod jlr_v2;
 mod ford_v2;
 mod ford_v3;
@@ -93,7 +93,7 @@ mod vag;
 mod fiat_v0;
 mod fiat_marelli;
 mod fiat_v1;
-pub(crate) mod hitag2;
+pub mod hitag2;
 pub mod hitag2_hell;
 pub mod hitag2_keys;
 pub mod remote_tags;
@@ -314,7 +314,7 @@ pub use rtl433::{is_keeloq_chip, redecode_keeloq_chip};
 pub use flipper_key::FlipperKey;
 pub use tx_copies::{repeated, transmission, transmission_native};
 pub(crate) use tx_copies::base_te;
-pub(crate) use fiat_v1::saved_key_any_epoch as fiat_v1_saved_key_any_epoch;
+pub use fiat_v1::saved_key_any_epoch as fiat_v1_saved_key_any_epoch;
 pub use stream_locator::{LocatedFrame, StreamLocator};
 pub use info::{has_checksum_for, lookup as protocol_info, ProtocolInfo};
 /// PSA TEA key recovery for the signal menu's "Recover key" action (ProtoPirate's brute force,
@@ -359,14 +359,14 @@ pub fn hitag2_replay_only(protocol: &str, signal: &DecodedSignal) -> bool {
 }
 
 /// Test support: a Fiat V1 decode, its key known or not ([`fiat_v1::FiatV1Decoder::test_signal`]).
-#[cfg(test)]
-pub(crate) fn fiat_v1_test_signal(uid: u32, button: u8, control: u16, known: bool) -> DecodedSignal {
+#[cfg(any(test, feature = "testing"))]
+pub fn fiat_v1_test_signal(uid: u32, button: u8, control: u16, known: bool) -> DecodedSignal {
     fiat_v1::FiatV1Decoder::test_signal(uid, button, control, known)
 }
 
 /// Test support: the Fiat V1 frames read in `signal`.
-#[cfg(test)]
-pub(crate) fn fiat_v1_test_decode(signal: &[LevelDuration]) -> Vec<DecodedSignal> {
+#[cfg(any(test, feature = "testing"))]
+pub fn fiat_v1_test_decode(signal: &[LevelDuration]) -> Vec<DecodedSignal> {
     fiat_v1::FiatV1Decoder::test_decode(signal)
 }
 
@@ -1869,7 +1869,7 @@ impl ProtocolRegistry {
 
     /// Feed `pairs` to the decoder `name` resolves to, alone and as new: every frame it reports.
     /// The app reads what it just transmitted this way (`app/tx.rs`).
-    pub(crate) fn decode_with(&mut self, name: &str, pairs: &[LevelDuration]) -> Vec<DecodedSignal> {
+    pub fn decode_with(&mut self, name: &str, pairs: &[LevelDuration]) -> Vec<DecodedSignal> {
         let Some(lookup) = self.get(name).map(|d| d.name()) else { return Vec::new() };
         self.start_input();
         let Some(dec) = self.decoders.iter_mut().find(|d| d.name() == lookup) else { return Vec::new() };

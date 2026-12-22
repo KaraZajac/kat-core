@@ -1045,7 +1045,7 @@ mod tests {
         assert_eq!(FiatV2Decoder::find_key(&raw), None);
         assert!(!FiatV2Decoder::has_key(&original));
         assert!(crate::protocols::hitag2_replay_only("Fiat V2", &original));
-        hitag2_keys::tests::remember_for_test(uid, key);
+        hitag2_keys::remember_for_test(uid, key);
         assert_eq!(FiatV2Decoder::find_key(&raw), Some((key, 1)));
         assert!(FiatV2Decoder::has_key(&original));
         assert!(!crate::protocols::hitag2_replay_only("Fiat V2", &original));
@@ -1427,7 +1427,7 @@ mod tests {
         };
         let (lock, unlock, other) = (frame(LOCK, 0x155), frame(LOCK, 0x156), hitag2_frame(LOCK, 0x090));
         assert!(lock.crc_valid && !FiatV2Decoder::has_key(&lock));
-        hitag2_keys::tests::remember_for_test(uid, key);
+        hitag2_keys::remember_for_test(uid, key);
         assert!(FiatV2Decoder::has_key(&lock) && FiatV2Decoder::has_key(&unlock));
         assert!(!FiatV2Decoder::has_key(&FiatV2Decoder::build_signal(&other)), "another remote");
         assert!(!FiatV2Decoder::recomputes(&lock), "still replayed");

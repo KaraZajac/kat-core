@@ -368,16 +368,15 @@ mod tests {
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "cu8")).collect();
         files.sort();
         assert_eq!(files.len(), 4);
-        let mut reg = crate::protocols::ProtocolRegistry::new();
         let mut failures = Vec::new();
         for cu8 in &files {
-            let r = crate::headless::decode_file(&mut reg, cu8, None, None, false).unwrap();
+            let r = crate::recording::open(cu8).unwrap();
             let got: Vec<(u32, u8, u32)> = r
-                .decodes
+                .frames
                 .iter()
-                .filter(|d| d.protocol.starts_with("Microchip-HCS362 ["))
-                .map(|d| {
-                    let (fix, hop) = crate::protocols::keeloq::fix_hop(d.data);
+                .filter(|f| f.protocol.starts_with("Microchip-HCS362 ["))
+                .map(|f| {
+                    let (fix, hop) = crate::protocols::keeloq::fix_hop(f.signal.data);
                     (fix & 0x0FFF_FFFF, (((fix >> 28) as u8 & 1) << 3) | ((fix >> 28) as u8 >> 1), hop)
                 })
                 .collect();
@@ -390,7 +389,7 @@ mod tests {
             if n < 8 {
                 failures.push(format!("{}: rtl_433 {id:07X} btn {button} {hop:08X} ×8, KAT {n}× ({got:X?})", cu8.display()));
             }
-            let others: Vec<&str> = r.decodes.iter().map(|d| d.protocol.as_str()).filter(|p| !p.starts_with("Microchip-HCS362")).collect();
+            let others: Vec<&str> = r.frames.iter().map(|f| f.protocol.as_str()).filter(|p| !p.starts_with("Microchip-HCS362")).collect();
             if !others.is_empty() {
                 failures.push(format!("{}: also {others:?}", cu8.display()));
             }

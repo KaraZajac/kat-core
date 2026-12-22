@@ -685,7 +685,7 @@ mod tests {
         let f = hell::frame_of("Hitag2", &sig).unwrap();
         assert_eq!((f.remote, f.uid, f.hop, f.cnt, f.btn), (Hitag2Remote::Hitag2Rke, uid, ks, 0x101, 1));
         assert!(!Hitag2RkeDecoder::has_key(&sig));
-        crate::protocols::hitag2_keys::tests::remember_for_test(uid, key);
+        crate::protocols::hitag2_keys::remember_for_test(uid, key);
         assert!(Hitag2RkeDecoder::has_key(&sig));
         assert_eq!(Hitag2RkeDecoder::saved_key(&sig), Some(key));
         // A 0 or all-ones UID is refused, as for the other HITAG2 remotes, and so is a frame that is

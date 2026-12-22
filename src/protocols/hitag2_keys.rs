@@ -363,19 +363,21 @@ pub fn adopt_file_key(uid: u32, key: [u8; 6], epoch: u32) {
     }
 }
 
+/// Test support: give remote `uid` a key for this test process (other tests must use other UIDs: the
+/// database is global, as the firmwares' file is).
+#[cfg(any(test, feature = "testing"))]
+pub fn remember_for_test(uid: u32, key: [u8; 6]) {
+    remember_for_test_at(uid, key, 0);
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn remember_for_test_at(uid: u32, key: [u8; 6], epoch: u32) {
+    remember(uid, Record { key: Some(key), epoch: epoch & EPOCH_MASK, seed: None });
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// Give remote `uid` a key for this test process (other tests must use other UIDs: the
-    /// database is global, as the firmwares' file is).
-    pub(crate) fn remember_for_test(uid: u32, key: [u8; 6]) {
-        remember_for_test_at(uid, key, 0);
-    }
-
-    pub(crate) fn remember_for_test_at(uid: u32, key: [u8; 6], epoch: u32) {
-        remember(uid, Record { key: Some(key), epoch: epoch & EPOCH_MASK, seed: None });
-    }
 
     /// Lines as `hitag2_key_db_format_line` writes them and `_parse_line` reads them.
     #[test]

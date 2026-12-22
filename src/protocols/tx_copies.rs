@@ -413,7 +413,9 @@ mod tests {
             let name = multi.iter().copied().find(|&m| m == p.name()).unwrap();
             check(name, p.encode(&d, d.button.unwrap_or(0)).unwrap());
         }
-        let untested: Vec<&&str> = multi.iter().filter(|n| !seen.contains_key(*n)).collect();
+        // Fiat V1's frames come from the recordings alone.
+        let recordings = std::path::Path::new("IMPORTS/fiat").exists();
+        let untested: Vec<&&str> = multi.iter().filter(|n| !seen.contains_key(*n) && (recordings || **n != "Fiat V1")).collect();
         assert!(untested.is_empty(), "no transmission checked for {untested:?}");
     }
 

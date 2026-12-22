@@ -3,9 +3,8 @@
 //! the frames cut out of its noise ([RxStream]) and the RAW `.sub` a transmission is played from.
 //!
 //! The port is anything that reads and writes bytes ([Port]): desktop KAT opens the Flipper's USB
-//! serial device (`flipper.rs`, the worker thread and the controller); KAT Mobile talks to it over
-//! Android's USB host API (its `mobile_flipper.rs`), with this file copied unchanged into its core.
-//! How it works is in `flipper.rs`'s module docs.
+//! serial device (its `src/radio/flipper.rs`, the worker thread and the controller, whose module docs
+//! say how it works); KAT Mobile talks to it over Android's USB host API (its `mobile_flipper.rs`).
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -21,37 +20,37 @@ use super::preset::{self, PresetDef, RfPreset, TxModulation};
 
 /// The Flipper's console: a byte stream both ways. A read waits a little (desktop: 20 ms) and
 /// returns `TimedOut` / `WouldBlock` when nothing came; `Ok(0)` means the console closed.
-pub(crate) trait Port: Read + Write + Send {}
+pub trait Port: Read + Write + Send {}
 impl<T: Read + Write + Send + ?Sized> Port for T {}
 
 /// Where [RxStream] hands each burst: a capture of its pulses, frequency and on-air time.
-pub(crate) type BurstSink = Box<dyn FnMut(Capture) + Send>;
+pub type BurstSink = Box<dyn FnMut(Capture) + Send>;
 
 /// The console's prompt, after every command.
-pub(crate) const PROMPT: &[u8] = b"\r\n>: ";
+pub const PROMPT: &[u8] = b"\r\n>: ";
 /// Where KAT puts the file it transmits: the Flipper's app-data folder.
-pub(crate) const TX_DIR: &str = "/ext/apps_data/kat";
-pub(crate) const TX_FILE: &str = "/ext/apps_data/kat/tx.sub";
+pub const TX_DIR: &str = "/ext/apps_data/kat";
+pub const TX_FILE: &str = "/ext/apps_data/kat/tx.sub";
 /// `storage write_chunk` size (scripts/flipper_replay.py sends every test file this way).
-pub(crate) const CHUNK: usize = 512;
+pub const CHUNK: usize = 512;
 /// How long one read of the port waits for bytes (the worker's reaction time).
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_millis(20);
+pub const READ_TIMEOUT: Duration = Duration::from_millis(20);
 /// Pulses after a frame's last one that go into its burst: the app's decode reads up to two more
 /// (a frame reported on the middle of its last bit, a decoder holding a frame for one pulse).
-pub(crate) const TAIL_PULSES: u64 = 2;
+pub const TAIL_PULSES: u64 = 2;
 /// How far back from its last pulse a frame's start is looked for (about 3 s of dense noise).
-pub(crate) const MAX_LOOKBACK: u64 = 20_000;
+pub const MAX_LOOKBACK: u64 = 20_000;
 /// At most this many regular pulses are added before a frame (its preamble, see frame_start).
-pub(crate) const MAX_PREAMBLE_EXTENSION: usize = 4_000;
+pub const MAX_PREAMBLE_EXTENSION: usize = 4_000;
 
 // ---- the console ----------------------------------------------------------------------------------
 
-pub(crate) fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Console output as text: no terminal colour codes, no echo of the command line, trimmed.
-pub(crate) fn clean_output(bytes: &[u8], command: &str) -> String {
+pub fn clean_output(bytes: &[u8], command: &str) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -75,14 +74,14 @@ pub(crate) fn clean_output(bytes: &[u8], command: &str) -> String {
 }
 
 /// A session on the Flipper's command line.
-pub(crate) struct Console {
+pub struct Console {
     port: Box<dyn Port>,
     /// Bytes read and not consumed yet.
-    pub(crate) pending: Vec<u8>,
+    pub pending: Vec<u8>,
     /// `/ext/apps_data/kat` exists (made once per session).
     tx_dir_ready: bool,
     /// True once the underlying serial port hits EOF or a fatal I/O error (e.g. USB unplug).
-    pub(crate) broken: bool,
+    pub broken: bool,
     /// The radio `rx_raw` and `tx_from_file` ask for: 0 the built-in CC1101, 1 an external module
     /// on the GPIO header ([Console::use_radio] sets them; 0 until then).
     rx_device: u8,
@@ -92,7 +91,7 @@ pub(crate) struct Console {
 impl Console {
     /// A session on an open port: past the banner of a new connection, or whatever an earlier
     /// session left running (Ctrl+C ends an `rx_raw`), to a fresh prompt.
-    pub(crate) fn with_port(port: Box<dyn Port>) -> Result<Self> {
+    pub fn with_port(port: Box<dyn Port>) -> Result<Self> {
         let mut c = Self { port, pending: Vec::new(), tx_dir_ready: false, broken: false, rx_device: 0, tx_device: 0 };
         c.send(b"\x03\r")?;
         if c.read_until(PROMPT, Duration::from_secs(3))?.is_none() {
@@ -110,7 +109,7 @@ impl Console {
         Ok(c)
     }
 
-    pub(crate) fn send(&mut self, bytes: &[u8]) -> Result<()> {
+    pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         if let Err(e) = self.port.write_all(bytes).and_then(|()| self.port.flush()) {
             self.broken = true;
             return Err(e.into());
@@ -119,7 +118,7 @@ impl Console {
     }
 
     /// Read what has arrived (waits up to [READ_TIMEOUT]); the number of bytes added.
-    pub(crate) fn read_more(&mut self) -> Result<usize> {
+    pub fn read_more(&mut self) -> Result<usize> {
         let mut buf = [0u8; 8192];
         match self.port.read(&mut buf) {
             Ok(0) => {
@@ -139,7 +138,7 @@ impl Console {
     }
 
     /// Read until one of `tokens` arrives: which one, and the bytes before it (both consumed).
-    pub(crate) fn read_until_any(&mut self, tokens: &[&[u8]], timeout: Duration) -> Result<Option<(usize, Vec<u8>)>> {
+    pub fn read_until_any(&mut self, tokens: &[&[u8]], timeout: Duration) -> Result<Option<(usize, Vec<u8>)>> {
         let end = Instant::now() + timeout;
         loop {
             let first = tokens
@@ -159,12 +158,12 @@ impl Console {
         }
     }
 
-    pub(crate) fn read_until(&mut self, token: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>> {
+    pub fn read_until(&mut self, token: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>> {
         Ok(self.read_until_any(&[token], timeout)?.map(|(_, b)| b))
     }
 
     /// One command; its output.
-    pub(crate) fn command(&mut self, line: &str, timeout: Duration) -> Result<String> {
+    pub fn command(&mut self, line: &str, timeout: Duration) -> Result<String> {
         self.send(format!("{line}\r").as_bytes())?;
         match self.read_until(PROMPT, timeout)? {
             Some(out) => Ok(clean_output(&out, line)),
@@ -179,7 +178,7 @@ impl Console {
 
     /// Whether this firmware's `rx_raw` takes a preset (doctor-firmware's). Not a frequency, so it
     /// prints its usage line and receives nothing.
-    pub(crate) fn rx_presets_supported(&mut self) -> Result<bool> {
+    pub fn rx_presets_supported(&mut self) -> Result<bool> {
         let out = self.command("subghz rx_raw kat", Duration::from_secs(3))?;
         if let Some(why) = console_refusal(&out) {
             bail!("the Flipper refused `subghz rx_raw`: {why}");
@@ -188,7 +187,7 @@ impl Console {
     }
 
     /// Start `rx_raw`: Ok once the Flipper says it listens; its answer as the error when it refuses.
-    pub(crate) fn start_rx(&mut self, frequency: u32, preset: Option<&str>) -> Result<()> {
+    pub fn start_rx(&mut self, frequency: u32, preset: Option<&str>) -> Result<()> {
         let line = match (preset, self.rx_device) {
             (Some(p), device) => format!("subghz rx_raw {frequency} {device} {p}"),
             (None, 0) => format!("subghz rx_raw {frequency}"),
@@ -213,7 +212,7 @@ impl Console {
     }
 
     /// Stop `rx_raw` (Ctrl+C); what it printed until the prompt came back.
-    pub(crate) fn stop_rx(&mut self) -> Result<Vec<u8>> {
+    pub fn stop_rx(&mut self) -> Result<Vec<u8>> {
         self.send(b"\x03")?;
         let mut out = std::mem::take(&mut self.pending);
         match self.read_until(PROMPT, Duration::from_secs(3))? {
@@ -226,7 +225,7 @@ impl Console {
     }
 
     /// Write `data` to `path` on the Flipper (`storage write_chunk` appends, so remove it first).
-    pub(crate) fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         self.command(&format!("storage remove {path}"), Duration::from_secs(5))?;
         for (i, chunk) in data.chunks(CHUNK).enumerate() {
             let line = format!("storage write_chunk {path} {}", chunk.len());
@@ -249,7 +248,7 @@ impl Console {
     }
 
     /// Put `file` on the SD card and play it once; the Flipper's refusal as the error.
-    pub(crate) fn transmit(&mut self, file: &str, air_us: u64) -> Result<()> {
+    pub fn transmit(&mut self, file: &str, air_us: u64) -> Result<()> {
         if !self.tx_dir_ready {
             // "already exists" when they do; a missing SD card shows in the write below.
             for dir in ["/ext/apps_data", TX_DIR] {
@@ -271,7 +270,7 @@ impl Console {
     /// that finds it, for what this firmware does on it (every firmware sends on it; only
     /// doctor-firmware's `rx_raw` receives on it). The rest stays on the built-in radio. The probe,
     /// when one ran.
-    pub(crate) fn use_radio(&mut self, choice: RadioChoice) -> Result<Option<FlipperProbe>> {
+    pub fn use_radio(&mut self, choice: RadioChoice) -> Result<Option<FlipperProbe>> {
         self.rx_device = 0;
         self.tx_device = 0;
         if choice == RadioChoice::Internal {
@@ -284,7 +283,7 @@ impl Console {
     }
 
     /// The radios `rx_raw` and `tx_from_file` ask for (0 built-in, 1 external).
-    pub(crate) fn devices(&self) -> (u8, u8) {
+    pub fn devices(&self) -> (u8, u8) {
         (self.rx_device, self.tx_device)
     }
 
@@ -294,7 +293,7 @@ impl Console {
     /// `check_external` and the driver there, whether a module answers ([Self::external_answers]).
     /// `tx_from_file` is never run for it: without arguments, Momentum and others play a default
     /// file (`/ext/subghz/test.sub`).
-    pub(crate) fn probe(&mut self, check_external: bool) -> Result<FlipperProbe> {
+    pub fn probe(&mut self, check_external: bool) -> Result<FlipperProbe> {
         let mut probe = FlipperProbe::default();
         let info = self.command("info device", Duration::from_secs(3))?;
         probe.firmware = firmware_of(&info);
@@ -360,7 +359,7 @@ impl Console {
 /// Where every firmware KAT follows loads external radios from: plugins on the SD card, the
 /// external CC1101's being `radio_device_cc1101_ext.fal`. Only the built-in CC1101 is part of the
 /// firmware.
-pub(crate) const EXT_PLUGIN_DIR: &str = "/ext/apps_data/subghz/plugins";
+pub const EXT_PLUGIN_DIR: &str = "/ext/apps_data/subghz/plugins";
 const EXT_PLUGIN_NAME: &str = "cc1101_ext";
 /// Where the external check listens: a frequency every CC1101 tunes.
 const EXT_CHECK_HZ: u32 = 433_920_000;
@@ -368,7 +367,7 @@ const EXT_CHECK_HZ: u32 = 433_920_000;
 /// Which of the Flipper's radios KAT asks for (desktop: config `flipper_radio`; KAT Mobile: its
 /// Flipper setting).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RadioChoice {
+pub enum RadioChoice {
     /// The built-in CC1101 and its antenna.
     #[default]
     Internal,
@@ -379,7 +378,7 @@ pub(crate) enum RadioChoice {
 
 impl RadioChoice {
     /// `internal` / `external` (also `int` / `ext`); anything else: None.
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "internal" | "int" => Some(Self::Internal),
             "external" | "ext" => Some(Self::External),
@@ -387,7 +386,7 @@ impl RadioChoice {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Internal => "internal",
             Self::External => "external",
@@ -397,23 +396,23 @@ impl RadioChoice {
 
 /// What a Flipper's firmware and radios offer ([Console::probe]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FlipperProbe {
+pub struct FlipperProbe {
     /// The firmware, from `info device`: "Momentum mntm-009 (dev, 1a2b3c4)". None: it printed
     /// none. Its other lines (the Flipper's name, its hardware ID, …) are not kept.
-    pub(crate) firmware: Option<String>,
+    pub firmware: Option<String>,
     /// `subghz rx_raw` takes a radio (doctor-firmware's; the other firmwares' always receive on the
     /// built-in one), and a receive preset.
-    pub(crate) rx_raw_radio: bool,
-    pub(crate) rx_raw_presets: bool,
+    pub rx_raw_radio: bool,
+    pub rx_raw_presets: bool,
     /// `subghz tx_from_file` takes a radio (every firmware KAT follows).
-    pub(crate) tx_radio: bool,
+    pub tx_radio: bool,
     /// `subghz rx` takes a radio (the external check runs on it).
-    pub(crate) rx_radio: bool,
+    pub rx_radio: bool,
     /// The external CC1101's driver is on the SD card ([EXT_PLUGIN_DIR]).
-    pub(crate) external_driver: bool,
+    pub external_driver: bool,
     /// An external module answered (`subghz rx <Hz> 1` listened on radio 1). None: not checked
     /// (no driver, or no radio choice on `subghz rx`).
-    pub(crate) external_found: Option<bool>,
+    pub external_found: Option<bool>,
 }
 
 impl FlipperProbe {
@@ -422,17 +421,17 @@ impl FlipperProbe {
     }
 
     /// The radio `rx_raw` asks for under `choice` (0 built-in, 1 external).
-    pub(crate) fn rx_device(&self, choice: RadioChoice) -> u8 {
+    pub fn rx_device(&self, choice: RadioChoice) -> u8 {
         u8::from(self.external_usable(choice) && self.rx_raw_radio)
     }
 
     /// The radio `tx_from_file` asks for under `choice`.
-    pub(crate) fn tx_device(&self, choice: RadioChoice) -> u8 {
+    pub fn tx_device(&self, choice: RadioChoice) -> u8 {
         u8::from(self.external_usable(choice) && self.tx_radio)
     }
 
     /// What the probe found, a line each (KAT's `:flipper` overlay, KAT Mobile's Flipper settings).
-    pub(crate) fn report(&self) -> Vec<String> {
+    pub fn report(&self) -> Vec<String> {
         let yes_no = |b: bool| if b { "yes" } else { "no" };
         vec![
             format!("Firmware: {}", self.firmware.as_deref().unwrap_or("not reported")),
@@ -463,7 +462,7 @@ impl FlipperProbe {
     }
 
     /// The radios in use under `choice`, in a line (status messages, the log).
-    pub(crate) fn summary(&self, choice: RadioChoice) -> String {
+    pub fn summary(&self, choice: RadioChoice) -> String {
         if choice == RadioChoice::Internal {
             return "built-in radio".to_string();
         }
@@ -522,7 +521,7 @@ fn listening_device(rest: &str) -> Option<u32> {
 /// doctor-firmware, Flipper-ARF, FoxFW) prints "Listening at <file>. Frequency=…, Protocol=…" and
 /// "Press CTRL+C to stop" when it starts sending (the region lock speaks after that line): output
 /// without it is no transmission either, whatever it says.
-pub(crate) fn tx_refusal(out: &str) -> Option<String> {
+pub fn tx_refusal(out: &str) -> Option<String> {
     if let Some(why) = console_refusal(out) {
         return Some(why);
     }
@@ -551,7 +550,7 @@ pub(crate) fn tx_refusal(out: &str) -> Option<String> {
 /// the problem (KAT sends a valid frequency and radio). F3, F2 and Honda1, like any name outside its
 /// own table, come from `subghz/assets/setting_user` on the SD card, which it ships only as
 /// `setting_user.example`. None: another answer.
-pub(crate) fn preset_refusal(text: &str, preset: &str) -> Option<String> {
+pub fn preset_refusal(text: &str, preset: &str) -> Option<String> {
     if !text.contains("illegal option") {
         return None;
     }
@@ -574,7 +573,7 @@ pub(crate) fn preset_refusal(text: &str, preset: &str) -> Option<String> {
 /// Flipper (`storage` it does), and loads `subghz` from the SD card, which fails when the card's
 /// files are for another firmware version (a Flipper whose firmware was flashed without them).
 /// Older firmwares say "`…` command not found" for a command they lack. None: no such answer.
-pub(crate) fn console_refusal(text: &str) -> Option<String> {
+pub fn console_refusal(text: &str) -> Option<String> {
     let why = if text.contains("cannot be run while an application is open") {
         "an app is open on the Flipper; close it (the console runs no Sub-GHz command while one is open)"
     } else if text.contains("failed to load external command") {
@@ -592,19 +591,19 @@ pub(crate) fn console_refusal(text: &str) -> Option<String> {
 
 /// What `rx_raw` prints, read as it arrives (a token may be cut between two reads).
 #[derive(Default)]
-pub(crate) struct RawParser {
+pub struct RawParser {
     word: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum RawItem {
+pub enum RawItem {
     Pulse(LevelDuration),
     /// `.`: the Flipper's buffer overran, pulses are missing here.
     Break,
 }
 
 impl RawParser {
-    pub(crate) fn push(&mut self, bytes: &[u8], out: &mut Vec<RawItem>) {
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<RawItem>) {
         for &b in bytes {
             if b.is_ascii_whitespace() {
                 self.end_word(out);
@@ -615,7 +614,7 @@ impl RawParser {
     }
 
     /// A word ends (whitespace, or the stream stopped): a pulse, a break, or text to skip.
-    pub(crate) fn end_word(&mut self, out: &mut Vec<RawItem>) {
+    pub fn end_word(&mut self, out: &mut Vec<RawItem>) {
         match self.word.as_slice() {
             b"." => out.push(RawItem::Break),
             [sign @ (b'+' | b'-'), digits @ ..] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
@@ -632,7 +631,7 @@ impl RawParser {
 
 /// Receive processing: the stream's recent pulses, the decoders reading it, and the frames found
 /// that wait for the pulses after them (see the module docs).
-pub(crate) struct RxStream {
+pub struct RxStream {
     frequency: u32,
     rf: RfModulation,
     session: u64,
@@ -654,7 +653,7 @@ pub(crate) struct RxStream {
 impl RxStream {
     /// `session`: the receive session the bursts' on-air times count from (desktop:
     /// `radio::rx::new_session`).
-    pub(crate) fn new(frequency: u32, rf: RfModulation, report_unchecked: bool, session: u64, sink: BurstSink) -> Self {
+    pub fn new(frequency: u32, rf: RfModulation, report_unchecked: bool, session: u64, sink: BurstSink) -> Self {
         let polarities: &[bool] = if rf == RfModulation::FM { &[false, true] } else { &[false] };
         let locators: Vec<StreamLocator> = polarities
             .iter()
@@ -679,7 +678,7 @@ impl RxStream {
         self.first + self.pulses.len() as u64
     }
 
-    pub(crate) fn push(&mut self, p: LevelDuration) {
+    pub fn push(&mut self, p: LevelDuration) {
         let at = self.next();
         self.pulses.push_back((p, self.now_us));
         self.now_us += u64::from(p.duration_us);
@@ -693,7 +692,7 @@ impl RxStream {
 
     /// The stream broke (an overrun) or ended: frames held back for another pulse are reported,
     /// every waiting frame goes out, and no frame reaches back across this point.
-    pub(crate) fn brk(&mut self) {
+    pub fn brk(&mut self) {
         if let Some(at) = self.next().checked_sub(1) {
             for j in 0..self.locators.len() {
                 let found = self.locators[j].flush();
@@ -802,24 +801,26 @@ impl RxStream {
 }
 
 /// A running `rx_raw`.
-pub(crate) struct Receiving {
-    pub(crate) frequency: u32,
+pub struct Receiving {
+    pub frequency: u32,
+    /// Pulses received since the program last took this count (KAT Mobile shows them coming in).
+    pub pending_pulse_count: u32,
     parser: RawParser,
     stream: RxStream,
 }
 
 impl Receiving {
     /// Start `rx_raw` at `frequency` (with doctor-firmware's `preset`), its pulses going to `stream`.
-    pub(crate) fn start(console: &mut Console, frequency: u32, preset: Option<&str>, stream: RxStream) -> Result<Self> {
+    pub fn start(console: &mut Console, frequency: u32, preset: Option<&str>, stream: RxStream) -> Result<Self> {
         console.start_rx(frequency, preset)?;
-        let mut r = Self { frequency, parser: RawParser::default(), stream };
+        let mut r = Self { frequency, pending_pulse_count: 0, parser: RawParser::default(), stream };
         let early = std::mem::take(&mut console.pending);
         r.feed(&early);
         Ok(r)
     }
 
     /// Read and process what arrived.
-    pub(crate) fn pump(&mut self, console: &mut Console) -> Result<()> {
+    pub fn pump(&mut self, console: &mut Console) -> Result<()> {
         console.read_more()?;
         let bytes = std::mem::take(&mut console.pending);
         // `rx_raw` prints pulses, dots and line breaks only: a prompt means it ended.
@@ -837,13 +838,16 @@ impl Receiving {
         self.parser.push(bytes, &mut items);
         for item in items {
             match item {
-                RawItem::Pulse(p) => self.stream.push(p),
+                RawItem::Pulse(p) => {
+                    self.pending_pulse_count = self.pending_pulse_count.saturating_add(1);
+                    self.stream.push(p);
+                }
                 RawItem::Break => self.stream.brk(),
             }
         }
     }
 
-    pub(crate) fn stop(mut self, console: &mut Console) -> Result<()> {
+    pub fn stop(mut self, console: &mut Console) -> Result<()> {
         let out = console.stop_rx();
         if let Ok(bytes) = &out {
             self.feed(bytes);
@@ -866,7 +870,7 @@ impl Receiving {
 /// receiver); for 2-FSK the preset KAT knows with that deviation (FM238 and FM476 by name, which
 /// every firmware has, others as their register image), else FM476's image with the nearest
 /// DEVIATN value.
-pub(crate) fn tx_preset(modulation: TxModulation) -> RfPreset {
+pub fn tx_preset(modulation: TxModulation) -> RfPreset {
     let TxModulation::Fsk { deviation_hz } = modulation else {
         return RfPreset::from_def(&preset::AM650);
     };
@@ -897,7 +901,7 @@ pub(crate) fn tx_preset(modulation: TxModulation) -> RfPreset {
 /// The RAW `.sub` KAT plays on the Flipper: the transmission at `frequency` with the preset of
 /// its modulation ([tx_preset]); adjacent pulses of one level merged, 512 values a line as the
 /// firmwares write them.
-pub(crate) fn tx_sub_text(signal: &[LevelDuration], frequency: u32, modulation: TxModulation) -> String {
+pub fn tx_sub_text(signal: &[LevelDuration], frequency: u32, modulation: TxModulation) -> String {
     let preset = tx_preset(modulation);
     let mut text = format!(
         "Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: {frequency}\nPreset: {}\n",

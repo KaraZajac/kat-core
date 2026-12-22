@@ -1,0 +1,37 @@
+[package]
+name = "kat-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.95"
+description = "The signal core of KAT, the Keyfob Analysis Toolkit: protocol decoders and encoders, receive pipeline, file formats and signal analysis"
+repository = "https://github.com/KaraZajac/kat-core"
+license = "BSD-3-Clause"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+num-complex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+# GPU key recovery (feature `gpu`): a compute backend over wgpu (Vulkan, Metal or DX12), shaders
+# compiled in-process by naga. The CPU search is always built and checks what the GPU finds.
+wgpu = { version = "0.20", optional = true }
+pollster = { version = "0.3", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+# The OpenCL backend loads the system's library at run time.
+libloading = { version = "0.8", optional = true }
+
+[features]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# An OpenCL backend for the HiTag2 search. The desktop keeps wgpu unless KAT_GPU_BACKEND=opencl; KAT
+# Mobile tries it first on a Qualcomm Adreno, whose Vulkan path stalled (KAT-Mobile #15).
+opencl = ["gpu", "dep:libloading"]
+# Test helpers and the pinned lists of decodes, for the tests of the programs built on the core.
+testing = []
+
+# The tests decode the whole recording library, which takes minutes longer without optimisation.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"

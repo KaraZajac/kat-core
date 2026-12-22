@@ -186,6 +186,8 @@ pub struct Burst {
     pub fm: Option<Vec<LevelDuration>>,
     /// Input sample index where the burst starts (for files: position in the recording).
     pub start_sample: u64,
+    /// Input sample index just past the stretch the burst was cut from.
+    pub end_sample: u64,
     /// Length from the first to the last carrier-present block (µs).
     pub duration_us: u64,
     /// Carrier level over the noise floor (dB, in the channel).
@@ -195,7 +197,8 @@ pub struct Burst {
     /// Measured FSK deviation (half the tone separation), when the burst is FSK.
     pub deviation_hz: Option<f32>,
     /// The burst's raw input IQ (device bytes), sliced from the pipeline's rolling buffer; None if
-    /// the samples had already scrolled out, or for a very long burst past the per-burst cap.
+    /// the samples had already scrolled out, for a very long burst past the per-burst cap, or when
+    /// the pipeline does not keep them ([RxPipeline::keep_iq]).
     pub iq: Option<std::sync::Arc<crate::capture::BurstIq>>,
 }
 
@@ -683,6 +686,7 @@ pub struct RxPipeline {
     iq_ring: VecDeque<u8>,
     iq_ring_start: u64,
     iq_format: IqFormat,
+    keep_iq: bool,
 }
 
 /// Most input IQ kept for burst extraction (≈6 s at 2 MS/s `cs8`); older samples scroll out.
@@ -691,7 +695,7 @@ const IQ_RING_MAX_BYTES: usize = 24 * 1024 * 1024;
 const IQ_MAX_BURST_SAMPLES: u64 = 8 * 1024 * 1024;
 /// Guard kept either side of a burst's IQ window (the FIR group delay means `start_sample` is
 /// only approximate), in seconds.
-pub(crate) const IQ_GUARD_S: f64 = 2e-3;
+pub const IQ_GUARD_S: f64 = 2e-3;
 
 impl RxPipeline {
     /// Pipeline for input at `sample_rate` S/s where the target (`frequency`, used to tag bursts)
@@ -754,7 +758,15 @@ impl RxPipeline {
             iq_ring: VecDeque::new(),
             iq_ring_start: 0,
             iq_format: IqFormat::Cs8,
+            keep_iq: true,
         }
+    }
+
+    /// Whether each burst comes with its raw samples ([Burst::iq]; it does unless told otherwise).
+    /// A program that does not store them saves the 24 MB they are kept in.
+    pub fn keep_iq(mut self, keep: bool) -> Self {
+        self.keep_iq = keep;
+        self
     }
 
     /// Input sample rate (S/s).
@@ -982,12 +994,14 @@ impl RxPipeline {
             }
             // Keep the processed input (blanked samples excluded) for burst IQ extraction; this
             // shares `start_sample`'s clock, since both count only processed input samples.
-            self.iq_format = format;
-            self.iq_ring.extend(chunk[skip * bps..].iter().copied());
-            if self.iq_ring.len() > IQ_RING_MAX_BYTES {
-                let drop = (self.iq_ring.len() - IQ_RING_MAX_BYTES).next_multiple_of(bps);
-                self.iq_ring.drain(..drop.min(self.iq_ring.len()));
-                self.iq_ring_start += (drop / bps) as u64;
+            if self.keep_iq {
+                self.iq_format = format;
+                self.iq_ring.extend(chunk[skip * bps..].iter().copied());
+                if self.iq_ring.len() > IQ_RING_MAX_BYTES {
+                    let drop = (self.iq_ring.len() - IQ_RING_MAX_BYTES).next_multiple_of(bps);
+                    self.iq_ring.drain(..drop.min(self.iq_ring.len()));
+                    self.iq_ring_start += (drop / bps) as u64;
+                }
             }
             let mut cur = std::mem::take(&mut self.conv);
             cur.clear();
@@ -1405,6 +1419,7 @@ impl RxPipeline {
             am: s.am,
             fm: s.fm,
             start_sample: region_start * self.wide_decim as u64,
+            end_sample: region_end * self.wide_decim as u64,
             duration_us: ((b.last_present_end - b.first_present) as f64 * 1e6 / self.fs_w) as u64,
             snr_db: s.snr_db,
             offset_hz: (carrier - self.target_w() + s.offset_hz as f64) as f32,

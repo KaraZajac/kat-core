@@ -374,11 +374,11 @@ pub fn add_keeloq_key(entry: MfKey) -> bool {
 /// under real manufacturer names, whose rules are name-based) take it while their keys are in,
 /// and the tests whose results depend on the keystore's contents (the IMPORTS golden test, Add
 /// Manually availability) take it so they never see those keys.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub static KEYSTORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Test helper: take the session keys named `names` out again (see [`add_keeloq_key`]).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn remove_keeloq_keys(names: &[&str]) {
     let mut keys = keystore_cell().write().unwrap_or_else(|e| e.into_inner());
     let next: Vec<MfKey> = keys.iter().filter(|e| !names.contains(&e.name.as_str())).cloned().collect();

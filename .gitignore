@@ -1,0 +1,4 @@
+target/
+# A local link to the reference firmwares, for the parity tests
+/REFERENCES
+*.swp

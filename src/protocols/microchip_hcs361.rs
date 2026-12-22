@@ -419,11 +419,10 @@ mod tests {
         }
         files.sort();
         assert_eq!(files.len(), 10);
-        let mut reg = crate::protocols::ProtocolRegistry::new();
         let mut failures = Vec::new();
         for cu8 in &files {
-            let r = crate::headless::decode_file(&mut reg, cu8, None, None, false).unwrap();
-            let decodes: Vec<(String, u64)> = r.decodes.into_iter().map(|d| (d.protocol, d.data)).collect();
+            let r = crate::recording::open(cu8).unwrap();
+            let decodes: Vec<(String, u64)> = r.frames.into_iter().map(|f| (f.protocol, f.signal.data)).collect();
             let got: Vec<(u32, u8, u32)> = decodes
                 .iter()
                 .filter(|(n, _)| n.starts_with("Microchip-HCS361 ["))

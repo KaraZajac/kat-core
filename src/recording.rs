@@ -1,0 +1,860 @@
+//! A recording opened for looking at: its pulses on one time line, the frames KAT's decoders read in
+//! them, and the button presses those frames belong to.
+//!
+//! A Flipper `.sub` is that time line already. An IQ recording is put on it by the receive pipeline:
+//! each burst's pulses where the burst was, silence between them. Nothing here writes a file or opens
+//! a radio.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Once, OnceLock};
+
+use crate::capture::RfModulation;
+use crate::export::flipper::{parse_sub_content, SubContent};
+use crate::lines::{self, Line};
+use crate::protocols::{self, DecodedSignal, ProtocolRegistry, ProtocolTiming};
+use crate::radio::dsp::IqFormat;
+use crate::radio::iq_file::{parse_name_hints, sidecar_hints, IqFileSpec, MAX_FILE_RATE, MIN_FILE_RATE};
+use crate::radio::pipeline::{Burst as RxBurst, RxPipeline};
+use crate::radio::LevelDuration;
+use num_complex::Complex;
+use serde::{Deserialize, Serialize};
+
+/// A pause this long (µs) ends a burst.
+const BURST_GAP_US: u32 = 8_000;
+/// Frames of one button press follow each other within this time (µs).
+const PRESS_GAP_US: u64 = 700_000;
+/// The longest pause inside a frame, between its preamble or sync and its data (µs).
+const INNER_GAP_US: u32 = 5_000;
+/// A pause longer than this (µs) at either end of a received burst is the silence around it.
+const AROUND_US: u32 = 2_000;
+/// The step (µs) an IQ recording's level is followed in, how far over its quiet a signal stands (as a
+/// power ratio), and the shortest one listed (µs).
+const LEVEL_STEP_US: f64 = 500.0;
+const LOUD: f32 = 10.0;
+const SHORTEST_US: u64 = 4_000;
+/// The largest IQ file opened (bytes): 10 minutes at 2 MS/s.
+const MAX_IQ_BYTES: u64 = 2_500_000_000;
+
+/// What kind of file the recording came from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    /// Pulses recorded by a Flipper (`.sub` RAW).
+    Pulses,
+    /// One saved frame without its pulses (a `.sub` key file).
+    Key,
+    /// Raw radio samples.
+    Iq(IqInfo),
+}
+
+/// An IQ file's format and place in the band.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IqInfo {
+    pub format: IqFormat,
+    pub centre_hz: u32,
+    pub sample_rate: u32,
+    pub samples: u64,
+    /// Whether the file (in its name or the text file beside it) or the user says the centre and the
+    /// rate; otherwise they are assumed.
+    pub centre_stated: bool,
+    pub rate_stated: bool,
+}
+
+/// What an IQ file was recorded with, said by the user where the file does not or is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IqSettings {
+    pub centre_hz: u32,
+    pub sample_rate: u32,
+}
+
+impl IqSettings {
+    /// The sample rates an IQ file can have.
+    pub const RATES: std::ops::RangeInclusive<u32> = MIN_FILE_RATE..=MAX_FILE_RATE;
+}
+
+/// One frame a decoder read.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    /// The protocol's name as KAT shows it.
+    pub protocol: String,
+    pub signal: DecodedSignal,
+    /// The button's name, where one is known.
+    pub button: Option<&'static str>,
+    /// Whether the frame's check holds; None: the protocol has none.
+    pub check: Option<bool>,
+    /// Its pulses in [`Recording::pulses`] (empty for a key file).
+    pub pulses: Range<usize>,
+    pub start_us: u64,
+    pub end_us: u64,
+}
+
+impl Frame {
+    /// The remote's number in hex, if the protocol sends one.
+    pub fn remote(&self) -> Option<String> {
+        self.signal.serial.map(|s| format!("{s:X}"))
+    }
+
+    pub fn counter(&self) -> Option<String> {
+        self.signal.counter.map(|c| format!("{c:04X}"))
+    }
+
+    /// The button's name, or its code when nobody names it.
+    pub fn button_label(&self) -> String {
+        match (self.button, self.signal.button) {
+            (Some(name), _) => name.to_string(),
+            (None, Some(code)) => format!("Button 0x{code:X}"),
+            (None, None) => self.protocol.clone(),
+        }
+    }
+
+    fn same_press(&self, next: &Frame) -> bool {
+        let rolling = match (self.signal.counter, next.signal.counter) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.signal.data == next.signal.data && self.signal.extra == next.signal.extra,
+        };
+        self.protocol == next.protocol
+            && self.signal.serial == next.signal.serial
+            && self.signal.button == next.signal.button
+            && rolling
+            && next.start_us.saturating_sub(self.end_us) < PRESS_GAP_US
+    }
+}
+
+/// One press of a button: the copies of its frame that were read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Press {
+    /// Their places in [`Recording::frames`], in the order they were sent; never empty.
+    pub frames: Vec<usize>,
+    pub start_us: u64,
+    pub end_us: u64,
+}
+
+/// A stretch of signal between two pauses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Burst {
+    pub start_us: u64,
+    pub end_us: u64,
+    /// The frame a decoder read in it, or the one it repeats (some decoders report a frame only once
+    /// its repeat confirms it). None: nothing read it.
+    pub frame: Option<usize>,
+    /// Level over the noise in dB, and the FSK deviation in Hz (IQ only).
+    pub snr_db: Option<f32>,
+    pub deviation_hz: Option<f32>,
+}
+
+/// The remotes of a recording: protocol, number, and which presses are theirs.
+pub type Remote = (String, Option<String>, Vec<usize>);
+
+/// An opened recording.
+#[derive(Debug, Clone)]
+pub struct Recording {
+    pub path: PathBuf,
+    /// The file's name without its folder.
+    pub name: String,
+    pub kind: Kind,
+    pub frequency: u32,
+    /// The Flipper preset it was recorded with ("AM650", "FM476", …).
+    pub preset: Option<String>,
+    pub modulation: Option<RfModulation>,
+    pub pulses: Vec<LevelDuration>,
+    /// Where each pulse starts (µs), and, as the last entry, where the recording ends.
+    pub starts: Vec<u64>,
+    pub frames: Vec<Frame>,
+    pub presses: Vec<Press>,
+    pub bursts: Vec<Burst>,
+    /// What was wrong with the file, when it could still be read.
+    pub note: Option<String>,
+}
+
+fn load_keys() {
+    static KEYS: Once = Once::new();
+    KEYS.call_once(protocols::keys::load_keystore_from_embedded);
+}
+
+/// The decoders, asked for their timing only; one set serves every recording.
+fn registry() -> &'static ProtocolRegistry {
+    static REGISTRY: OnceLock<ProtocolRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        load_keys();
+        ProtocolRegistry::new()
+    })
+}
+
+/// Whether [`open`] reads files with this name.
+pub fn can_open(path: &Path) -> bool {
+    crate::export::has_extension(path, "sub") || IqFormat::from_path(path).is_some()
+}
+
+/// Whether the file is one to open, without reading it.
+pub fn check(path: &Path) -> Result<(), String> {
+    if !can_open(path) {
+        return Err("Only Flipper .sub files and IQ recordings (.cs8, .cu8, .cf32, .C8, .C16) can be opened".to_string());
+    }
+    let bytes = std::fs::metadata(path).map_err(unreadable)?.len();
+    if bytes > MAX_IQ_BYTES {
+        return Err(format!("It is {:.1} GB; recordings up to 2.5 GB can be opened", bytes as f64 / 1e9));
+    }
+    Ok(())
+}
+
+/// Open a recording. The error is a sentence for the person who opened it.
+pub fn open(path: &Path) -> Result<Recording, String> {
+    open_as(path, None)
+}
+
+/// [`open`], an IQ file with these settings whatever the file says.
+pub fn open_as(path: &Path, set: Option<IqSettings>) -> Result<Recording, String> {
+    check(path)?;
+    load_keys();
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let recording = if IqFormat::from_path(path).is_some() { open_iq(path, name, set) } else { open_sub(path, name) }?;
+    if recording.kind != Kind::Key && recording.length_us() == 0 {
+        return Err("It is empty".to_string());
+    }
+    Ok(recording.finish())
+}
+
+fn open_sub(path: &Path, name: String) -> Result<Recording, String> {
+    let bytes = std::fs::read(path).map_err(unreadable)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut reg = ProtocolRegistry::new();
+    match parse_sub_content(&text).map_err(|e| format!("{e:#}"))? {
+        SubContent::Raw(sub) => {
+            let mut r = Recording::empty(path, name, Kind::Pulses, sub.frequency);
+            r.modulation = sub.preset.as_ref().and_then(|p| p.rf());
+            r.preset = sub.preset.as_ref().map(|p| p.label());
+            r.note = sub.damage.as_ref().map(|d| d.to_string());
+            for p in &sub.pairs {
+                r.push(LevelDuration::new(p.level, p.duration_us));
+            }
+            for (protocol, signal, at) in reg.process_signal_stream_rf_located(&r.pulses, sub.frequency, r.modulation) {
+                r.add_frame(protocol, signal, at);
+            }
+            r.bursts = r.find_bursts();
+            Ok(r)
+        }
+        SubContent::Key(key) => {
+            let Some((protocol, signal)) = reg.decode_key(&key) else { return Err(reg.key_refusal(&key)) };
+            let mut r = Recording::empty(path, name, Kind::Key, key.frequency);
+            r.add_frame(protocol, signal, 0..0);
+            Ok(r)
+        }
+    }
+}
+
+fn open_iq(path: &Path, name: String, set: Option<IqSettings>) -> Result<Recording, String> {
+    let spec = IqFileSpec::resolve(path.to_path_buf(), set.map(|s| s.centre_hz), set.map(|s| s.sample_rate), 433_920_000)?;
+    let (named, beside) = (parse_name_hints(&name), sidecar_hints(path));
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let samples = bytes / spec.format.bytes_per_sample() as u64;
+    let info = IqInfo {
+        format: spec.format,
+        centre_hz: spec.centre_hz,
+        sample_rate: spec.sample_rate,
+        samples,
+        centre_stated: set.is_some() || named.centre.or(beside.centre).is_some(),
+        rate_stated: set.is_some() || named.rate.or(beside.rate).is_some(),
+    };
+    let mut r = Recording::empty(path, name, Kind::Iq(info), spec.target_hz);
+    let mut reg = ProtocolRegistry::new();
+    let offset = f64::from(spec.target_hz) - f64::from(spec.centre_hz);
+    let mut pipeline = RxPipeline::new(spec.sample_rate, offset, spec.target_hz).keep_iq(false);
+    let rate = f64::from(spec.sample_rate);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut level = Level::new((rate * LEVEL_STEP_US / 1e6).max(1.0) as usize);
+    let mut iq = Vec::new();
+    loop {
+        let n = read_full(&mut file, &mut buf).map_err(unreadable)?;
+        iq.clear();
+        spec.format.convert(&buf[..n], &mut iq);
+        level.add(&iq);
+        for burst in pipeline.process(&buf[..n], spec.format) {
+            r.add_burst(&mut reg, &burst, rate);
+        }
+        if n < buf.len() {
+            break;
+        }
+    }
+    for burst in pipeline.flush() {
+        r.add_burst(&mut reg, &burst, rate);
+    }
+    r.silence_until((samples as f64 / rate * 1e6) as u64);
+    // The receiver leaves out what is not like a remote, or stands in the shadow of a stronger signal.
+    for (start_us, end_us) in level.loud(rate) {
+        if !r.bursts.iter().any(|b| b.start_us < end_us && b.end_us > start_us) {
+            r.bursts.push(Burst { start_us, end_us, frame: None, snr_db: None, deviation_hz: None });
+        }
+    }
+    r.bursts.sort_by_key(|b| b.start_us);
+    Ok(r)
+}
+
+/// The power of an IQ recording in steps of time.
+struct Level {
+    step: usize,
+    sum: f32,
+    n: usize,
+    power: Vec<f32>,
+}
+
+impl Level {
+    fn new(step: usize) -> Self {
+        Self { step, sum: 0.0, n: 0, power: Vec::new() }
+    }
+
+    fn add(&mut self, iq: &[Complex<f32>]) {
+        for x in iq {
+            self.sum += x.norm_sqr();
+            self.n += 1;
+            if self.n == self.step {
+                self.power.push(self.sum / self.step as f32);
+                (self.sum, self.n) = (0.0, 0);
+            }
+        }
+    }
+
+    /// Where the recording is well over its quiet parts: start and end in µs.
+    fn loud(&self, rate: f64) -> Vec<(u64, u64)> {
+        let mut sorted = self.power.clone();
+        if sorted.is_empty() {
+            return Vec::new();
+        }
+        let k = sorted.len() / 5;
+        // A squelched recording is silent in between; half a step of the receiver is quiet enough.
+        let quiet = sorted.select_nth_unstable_by(k, f32::total_cmp).1.max(0.25);
+        let us = |i: usize| (i as f64 * self.step as f64 / rate * 1e6) as u64;
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (i, _) in self.power.iter().enumerate().filter(|(_, p)| **p > quiet * LOUD) {
+            match out.last_mut() {
+                Some(last) if us(i) <= last.1 + u64::from(BURST_GAP_US) => last.1 = us(i + 1),
+                _ => out.push((us(i), us(i + 1))),
+            }
+        }
+        out.retain(|(a, b)| b - a >= SHORTEST_US);
+        out
+    }
+}
+
+/// Why a file was not read, for the person who opened it.
+pub fn unreadable(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "It could not be read: there is no such file".to_string(),
+        std::io::ErrorKind::PermissionDenied => "It could not be read: you do not have permission".to_string(),
+        std::io::ErrorKind::IsADirectory => "It is a folder".to_string(),
+        _ => format!("It could not be read: {e}"),
+    }
+}
+
+/// Fill `buf` as far as the file goes, so that a sample is never split between two calls.
+fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+impl Recording {
+    fn empty(path: &Path, name: String, kind: Kind, frequency: u32) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            name,
+            kind,
+            frequency,
+            preset: None,
+            modulation: None,
+            pulses: Vec::new(),
+            starts: vec![0],
+            frames: Vec::new(),
+            presses: Vec::new(),
+            bursts: Vec::new(),
+            note: None,
+        }
+    }
+
+    /// The recording's length (µs).
+    pub fn length_us(&self) -> u64 {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    /// The pulse on the air at `us` (None in a recording without pulses).
+    pub fn pulse_at(&self, us: u64) -> Option<usize> {
+        let last = self.pulses.len().checked_sub(1)?;
+        Some(self.starts.partition_point(|&s| s <= us).saturating_sub(1).min(last))
+    }
+
+    /// The press on the air at `us`, or the one nearest to it.
+    pub fn press_near(&self, us: u64) -> Option<usize> {
+        let away = |p: &Press| p.start_us.saturating_sub(us).max(us.saturating_sub(p.end_us));
+        (0..self.presses.len()).min_by_key(|&i| away(&self.presses[i]))
+    }
+
+    /// The first frame of press `i`.
+    pub fn press_frame(&self, i: usize) -> Option<&Frame> {
+        self.frames.get(*self.presses.get(i)?.frames.first()?)
+    }
+
+    /// The remotes heard, in the order they were first heard.
+    pub fn remotes(&self) -> Vec<Remote> {
+        let mut out: Vec<Remote> = Vec::new();
+        for i in 0..self.presses.len() {
+            let Some(f) = self.press_frame(i) else { continue };
+            let number = f.remote();
+            match out.iter_mut().find(|(p, n, _)| *p == f.protocol && *n == number) {
+                Some(entry) => entry.2.push(i),
+                None => out.push((f.protocol.clone(), number, vec![i])),
+            }
+        }
+        out
+    }
+
+    /// Where the bits of frame `i` are ([`lines::read`]).
+    pub fn line(&self, i: usize) -> Option<Line> {
+        let f = self.frames.get(i)?;
+        let coding = protocols::protocol_info(&f.protocol)?.encoding;
+        let decoder = registry().get(&f.protocol)?;
+        let pulses = self.pulses.get(f.pulses.clone()).filter(|p| !p.is_empty())?;
+        let start = self.starts[f.pulses.start];
+        // The protocol's own timing first, then the others it is sent with.
+        let mut best: Option<Line> = None;
+        for timing in std::iter::once(decoder.timing()).chain(decoder.timing_variants()) {
+            let Some(line) = lines::read(pulses, start, coding, &timing, &f.signal) else { continue };
+            if line.matched {
+                return Some(line);
+            }
+            if best.as_ref().is_none_or(|b| line.symbols.len() > b.symbols.len()) {
+                best = Some(line);
+            }
+        }
+        best
+    }
+
+    /// Add a pulse, joined to the one before when it has the same level.
+    fn push(&mut self, p: LevelDuration) {
+        if p.duration_us == 0 {
+            return;
+        }
+        let end = self.length_us() + u64::from(p.duration_us);
+        match self.pulses.last_mut() {
+            Some(last) if last.level == p.level => {
+                last.duration_us = last.duration_us.saturating_add(p.duration_us);
+                if let Some(e) = self.starts.last_mut() {
+                    *e = end;
+                }
+            }
+            _ => {
+                self.pulses.push(p);
+                self.starts.push(end);
+            }
+        }
+    }
+
+    fn silence_until(&mut self, us: u64) {
+        let left = us.saturating_sub(self.length_us());
+        self.push(LevelDuration::new(false, u32::try_from(left).unwrap_or(u32::MAX)));
+    }
+
+    fn add_frame(&mut self, protocol: String, signal: DecodedSignal, at: Range<usize>) {
+        let end = at.end.min(self.pulses.len());
+        let mut at = at.start.min(end)..end;
+        let mut end_us = self.starts[end];
+        if let Some(d) = registry().get(&protocol) {
+            let timing = d.timing();
+            at.start = frame_start(&self.pulses, at.clone(), &timing);
+            // The pause that ends a frame can hold its last half bit; the rest of it is silence.
+            if let Some(p) = self.pulses[at.clone()].last().filter(|p| !p.level) {
+                end_us = self.starts[end - 1] + u64::from(p.duration_us.min(timing.te_long));
+            }
+        }
+        let has_check = protocols::has_checksum_for(&protocol, signal.data_count_bit, signal.extra);
+        let frame = Frame {
+            button: protocols::frame_button_name(&protocol, &signal),
+            check: has_check.then_some(signal.crc_valid),
+            start_us: self.starts[at.start],
+            end_us,
+            pulses: at,
+            protocol,
+            signal,
+        };
+        // In the order they were sent.
+        let place = self.frames.partition_point(|f| f.end_us <= end_us);
+        self.frames.insert(place, frame);
+    }
+
+    /// Put a received burst on the time line, and the frames read in it.
+    fn add_burst(&mut self, reg: &mut ProtocolRegistry, b: &RxBurst, rate: f64) {
+        let start = (b.start_sample as f64 / rate * 1e6) as u64;
+        let mut best: Option<(RfModulation, &Vec<LevelDuration>, Vec<protocols::LocatedDecode>)> = None;
+        // FM first: a 2-FSK burst's AM path is its receiver's ripple.
+        for (path, pulses) in [(RfModulation::FM, &b.fm), (RfModulation::AM, &b.am)] {
+            let Some(pulses) = pulses else { continue };
+            let found = reg.process_signal_stream_path_located(pulses, b.frequency, Some(path));
+            if best.as_ref().is_none_or(|(_, _, f)| f.is_empty() && !found.is_empty()) {
+                best = Some((path, pulses, found));
+            }
+        }
+        // Frames come in the order they were sent, so the first of this burst's gets the next place.
+        let frame = best.as_ref().filter(|(_, _, f)| !f.is_empty()).map(|_| self.frames.len());
+        self.bursts.push(Burst {
+            start_us: start,
+            end_us: start + b.duration_us,
+            frame,
+            snr_db: Some(b.snr_db),
+            deviation_hz: b.deviation_hz,
+        });
+        let Some((path, pulses, found)) = best else { return };
+        self.modulation.get_or_insert(path);
+        self.silence_until(start);
+        // The silence around the burst comes with it; its place on the time line is known already.
+        let around = |p: &LevelDuration| !p.level && p.duration_us > AROUND_US;
+        let lead = usize::from(pulses.first().is_some_and(around));
+        let tail = pulses.len().saturating_sub(1).max(lead);
+        // Neighbours of one level become one pulse here; `place` says where each one went.
+        let mut place = Vec::with_capacity(pulses.len() + 1);
+        for (i, p) in pulses.iter().enumerate() {
+            let before = self.pulses.len();
+            let short = (i < lead || i >= tail) && around(p);
+            self.push(if short { LevelDuration::new(false, if i < lead { 0 } else { AROUND_US }) } else { *p });
+            place.push(if self.pulses.len() > before { before } else { before.saturating_sub(1) });
+        }
+        place.push(self.pulses.len());
+        for (protocol, signal, at) in found {
+            let (a, z) = (place[at.start.min(place.len() - 1)], place[at.end.min(place.len() - 1)]);
+            self.add_frame(protocol, signal, a..z.max(a + 1));
+        }
+    }
+
+    /// The bursts of a pulse recording: those with a frame, and those without one that keep the
+    /// clock of a remote heard here (so that receiver noise is not listed).
+    fn find_bursts(&self) -> Vec<Burst> {
+        let clocks: BTreeSet<u32> =
+            self.frames.iter().filter_map(|f| registry().get(&f.protocol)).map(|d| d.timing().te_short).collect();
+        let burst = |start_us, end_us, frame| Burst { start_us, end_us, frame, snr_db: None, deviation_hz: None };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.pulses.len() {
+            if is_gap(&self.pulses[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < self.pulses.len() && !is_gap(&self.pulses[i]) {
+                i += 1;
+            }
+            let (a, z) = (self.starts[start], self.starts[i]);
+            let mut inside = self.frames.iter().enumerate().filter(|(_, f)| f.start_us < z && f.end_us > a);
+            if let Some((n, first)) = inside.next() {
+                let last = inside.next_back().map_or(first, |(_, f)| f);
+                out.push(burst(first.start_us.max(a), last.end_us.clamp(a + 1, z.max(a + 1)), Some(n)));
+            } else if i - start >= 24 && clocks.iter().any(|&te| keeps_clock(&self.pulses[start..i], te)) {
+                out.push(burst(a, z, self.repeated(start..i)));
+            }
+        }
+        out
+    }
+
+    /// The frame read just before or after these pulses whose bits they carry.
+    fn repeated(&self, at: Range<usize>) -> Option<usize> {
+        let (from, to) = (self.starts[at.start], self.starts[at.end]);
+        // With the pause behind them, which can hold the last half bit.
+        let pulses = &self.pulses[at.start..(at.end + 1).min(self.pulses.len())];
+        self.frames.iter().position(|f| {
+            if f.start_us >= to + PRESS_GAP_US || f.end_us + PRESS_GAP_US <= from {
+                return false;
+            }
+            let (Some(info), Some(decoder)) = (protocols::protocol_info(&f.protocol), registry().get(&f.protocol)) else { return false };
+            let whole = |l: Line| l.matched && l.frame().len() >= f.signal.data_count_bit.min(64);
+            lines::read(pulses, from, info.encoding, &decoder.timing(), &f.signal).is_some_and(whole)
+        })
+    }
+
+    /// Group the frames into presses.
+    fn finish(mut self) -> Self {
+        for (i, f) in self.frames.iter().enumerate() {
+            // Another remote, or a copy read wrong, can stand between two copies.
+            let mut recent = self.presses.iter_mut().rev().take(8);
+            match recent.find(|p| p.frames.last().is_some_and(|&n| self.frames[n].same_press(f))) {
+                Some(p) => {
+                    p.frames.push(i);
+                    p.end_us = f.end_us;
+                }
+                None => self.presses.push(Press { frames: vec![i], start_us: f.start_us, end_us: f.end_us }),
+            }
+        }
+        // A copy no decoder reported belongs to the press it repeats.
+        for b in &self.bursts {
+            let Some(n) = b.frame else { continue };
+            let f = &self.frames[n];
+            if b.end_us > f.start_us && b.start_us < f.end_us {
+                continue;
+            }
+            if let Some(p) = self.presses.iter_mut().find(|p| p.frames.contains(&n)) {
+                p.start_us = p.start_us.min(b.start_us);
+                p.end_us = p.end_us.max(b.end_us);
+            }
+        }
+        self.presses.sort_by_key(|p| p.start_us);
+        self
+    }
+}
+
+fn is_gap(p: &LevelDuration) -> bool {
+    !p.level && p.duration_us >= BURST_GAP_US
+}
+
+/// Whether most of `pulses` are one to four times `te` long.
+fn keeps_clock(pulses: &[LevelDuration], te: u32) -> bool {
+    let fits = pulses.iter().filter(|p| on_clock(p, te)).count();
+    fits * 10 >= pulses.len() * 8
+}
+
+/// The pulse is near one to four times `te`.
+fn on_clock(p: &LevelDuration, te: u32) -> bool {
+    let n = (p.duration_us + te / 2) / te.max(1);
+    (1..=4).contains(&n) && p.duration_us.abs_diff(n * te) * 100 <= te * 45
+}
+
+/// Where the frame that ends `at` begins. A decoder's range reaches back to the frame before it, over
+/// silence and noise; the frame is the pulses in front of its end that keep the protocol's clock, over
+/// a pause inside it (between a sync and the data) but not over the one before it.
+fn frame_start(pulses: &[LevelDuration], at: Range<usize>, timing: &ProtocolTiming) -> usize {
+    let te = timing.te_short;
+    // Pulses off the clock among the last few: one or two are bad reception, more are the noise in
+    // front of the frame.
+    let mut strays: Vec<usize> = Vec::new();
+    for i in at.clone().rev() {
+        let p = &pulses[i];
+        if p.duration_us > 4 * te + te / 2 {
+            // The pause behind the frame's last pulse is the end of it, not its start.
+            if !p.level && p.duration_us > INNER_GAP_US && at.end - i > 3 {
+                return i + 1;
+            }
+        } else if !on_clock(p, te) {
+            strays.retain(|&s| s < i + 8);
+            strays.push(i);
+            if strays.len() > 2 {
+                return strays[0] + 1;
+            }
+        }
+    }
+    at.start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library(file: &str) -> Option<Recording> {
+        let path = Path::new("IMPORTS").join(file);
+        if !path.exists() {
+            eprintln!("Skip: {} not found", path.display());
+            return None;
+        }
+        Some(open(&path).unwrap())
+    }
+
+    /// Ten presses of five buttons, two each, as the file's name says; every frame's bits are found in
+    /// the pulses, and the frames start at their preamble, not in the noise before it.
+    #[test]
+    fn a_ford_escape_recording() {
+        let Some(r) = library("ford/2016_ford_escape_rs2_l2_u2_t2_p2.sub") else { return };
+        assert_eq!((r.frequency, r.preset.as_deref()), (314_980_000, Some("AM270")));
+        assert_eq!(r.starts.len(), r.pulses.len() + 1);
+        assert!(r.pulses.windows(2).all(|w| w[0].level != w[1].level));
+        let presses: Vec<(String, String)> =
+            (0..r.presses.len()).map(|i| r.press_frame(i).unwrap()).map(|f| (f.button_label(), f.counter().unwrap())).collect();
+        let want = ["Remote start", "Lock", "Unlock", "Trunk", "Panic"].iter().flat_map(|b| [b, b]);
+        let want: Vec<(String, String)> = want.enumerate().map(|(i, b)| (b.to_string(), format!("{:04X}", 0xB07D + i))).collect();
+        assert_eq!(presses, want);
+        assert_eq!(r.remotes().len(), 1);
+        assert_eq!(r.remotes()[0].1.as_deref(), Some("FCA7C7BF"));
+        for (i, f) in r.frames.iter().enumerate() {
+            assert_eq!(f.check, Some(true));
+            let length = f.end_us - f.start_us;
+            assert!((40_000..110_000).contains(&length), "frame {i}: {length} µs");
+            let line = r.line(i).unwrap_or_else(|| panic!("frame {i}: no bits"));
+            assert!(line.matched, "frame {i}");
+            let data = line.bytes().iter().take(8).fold(0u64, |v, b| (v << 8) | u64::from(b.value));
+            assert_eq!(data, f.signal.data, "frame {i}");
+        }
+        assert!(r.bursts.iter().filter(|b| b.frame.is_some()).count() >= 30);
+        assert!(r.bursts.iter().any(|b| b.frame.is_none()), "damaged copies are listed as not read");
+        assert_eq!(r.press_near(0), Some(0));
+        assert_eq!(r.press_near(r.length_us()), Some(9));
+    }
+
+    fn sub_file(name: &str, raw: &[i64]) -> Recording {
+        let words: Vec<String> = raw.iter().map(i64::to_string).collect();
+        let path = std::env::temp_dir().join(format!("kat-core-{name}-{}.sub", std::process::id()));
+        let head = "Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: 433920000\nPreset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW";
+        std::fs::write(&path, format!("{head}\nRAW_Data: {}\n", words.join(" "))).unwrap();
+        let r = open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        r
+    }
+
+    /// Four copies of a CAME frame, 23.36 ms apart, then nothing for 0.9 s; twice.
+    #[test]
+    fn a_press_is_every_copy_sent_and_not_the_silence_after_it() {
+        let mut raw = vec![-50_000];
+        for _ in 0..2 {
+            for _ in 0..4 {
+                raw.push(320);
+                for i in (0..12).rev() {
+                    raw.extend(if (0x5A3 >> i) & 1 == 1 { [-640, 320] } else { [-320, 640] });
+                }
+                raw.push(-11_520);
+            }
+            raw.push(-900_000);
+        }
+        let r = sub_file("copies", &raw);
+        assert_eq!(r.presses.len(), 2);
+        assert_eq!((r.bursts.len(), r.bursts.iter().filter(|b| b.frame.is_some()).count()), (8, 8));
+        for (p, start) in r.presses.iter().zip([50_000, 1_043_440]) {
+            let end = start + 3 * 23_360 + 11_840;
+            assert!(p.start_us.abs_diff(start) < 1_000 && p.end_us.abs_diff(end) < 1_000, "{p:?} for {start} to {end}");
+        }
+    }
+
+    /// A copy read wrong between two good ones does not split the press.
+    #[test]
+    fn another_frame_between_two_copies_leaves_one_press() {
+        let mut r = Recording::empty(Path::new("x.sub"), "x.sub".into(), Kind::Pulses, 433_920_000);
+        let frame = |serial: u32, start_us: u64| {
+            let mut signal = DecodedSignal::new(u64::from(serial), 32);
+            (signal.serial, signal.counter) = (Some(serial), Some(7));
+            Frame { protocol: "Ford V3".into(), signal, button: None, check: None, pulses: 0..0, start_us, end_us: start_us + 90_000 }
+        };
+        r.frames = vec![frame(1, 0), frame(2, 200_000), frame(1, 400_000), frame(1, 2_000_000)];
+        let r = r.finish();
+        let presses: Vec<(Vec<usize>, u64, u64)> = r.presses.iter().map(|p| (p.frames.clone(), p.start_us, p.end_us)).collect();
+        assert_eq!(presses, [(vec![0, 2], 0, 490_000), (vec![1], 200_000, 290_000), (vec![3], 2_000_000, 2_090_000)]);
+        assert_eq!(r.remotes().iter().map(|x| x.2.clone()).collect::<Vec<_>>(), [vec![0, 2], vec![1]]);
+    }
+
+    /// What a folder of recordings opens to, one line each: `KAT_OPEN=<file or folder> cargo test -p
+    /// kat-core --release open_them -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "prints what KAT_OPEN holds"]
+    fn open_them() {
+        let Some(root) = std::env::var_os("KAT_OPEN").map(PathBuf::from) else { return };
+        let mut files = vec![root];
+        let mut all: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+        while let Some(f) = files.pop() {
+            if f.is_dir() {
+                files.extend(std::fs::read_dir(&f).unwrap().flatten().map(|e| e.path()));
+                continue;
+            }
+            if !can_open(&f) {
+                continue;
+            }
+            let r = match open(&f) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{}: {e}", f.display());
+                    continue;
+                }
+            };
+            let (mut placed, mut some) = (0, 0);
+            for (i, x) in r.frames.iter().enumerate() {
+                let line = r.line(i);
+                placed += usize::from(line.as_ref().is_some_and(|l| l.matched));
+                some += usize::from(line.is_some());
+                let e = all.entry(x.protocol.clone()).or_default();
+                e.0 += 1;
+                e.1 += usize::from(line.as_ref().is_some_and(|l| l.matched));
+                e.2 += usize::from(line.is_some());
+            }
+            let long = r.frames.iter().map(|f| f.end_us - f.start_us).max().unwrap_or(0);
+            println!(
+                "{}: {:.2} s, {} presses, {} frames ({placed} placed, {some} with bits, longest {:.1} ms), bursts {} read {} not",
+                r.name, r.length_us() as f64 / 1e6, r.presses.len(), r.frames.len(), long as f64 / 1e3,
+                r.bursts.iter().filter(|b| b.frame.is_some()).count(), r.bursts.iter().filter(|b| b.frame.is_none()).count()
+            );
+        }
+        for (protocol, (n, placed, some)) in all {
+            println!("PROTOCOL {protocol}: {n} frames, {placed} placed, {some} with bits");
+        }
+    }
+
+    #[test]
+    fn a_key_file_and_files_that_do_not_open() {
+        if let Some(r) = library("kia-hyundai/hyu_v0_n1.sub") {
+            assert_eq!((r.kind.clone(), r.presses.len(), r.pulses.len()), (Kind::Key, 1, 0));
+            assert_eq!((r.length_us(), r.pulse_at(5), r.line(0)), (0, None, None));
+        }
+        let empty = std::env::temp_dir().join(format!("kat-core-empty-{}_433920000Hz_250000sps.cs8", std::process::id()));
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(open(&empty).unwrap_err(), "It is empty");
+        std::fs::remove_file(&empty).unwrap();
+        assert!(open(Path::new("nothing.txt")).unwrap_err().contains(".sub"));
+        assert!(open(Path::new("nothing.sub")).unwrap_err().contains("could not be read"));
+        assert!(can_open(Path::new("a/b.SUB")) && can_open(Path::new("x.cs8")) && !can_open(Path::new("x.png")));
+    }
+
+    /// An IQ recording: bursts where they were sent, their frames on the same time line.
+    #[test]
+    fn a_synthetic_iq_recording() {
+        // A CAME-like OOK frame twice, 60 ms apart, on a carrier at the centre.
+        let dir = std::env::temp_dir().join(format!("kat-core-recording-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ook_433920000Hz_250000sps.cs8");
+        let mut wave: Vec<(bool, u32)> = vec![(false, 200_000)];
+        for _ in 0..2 {
+            wave.push((true, 320));
+            for i in (0..12).rev() {
+                let one = (0x5A3 >> i) & 1 == 1;
+                wave.extend([(false, if one { 640 } else { 320 }), (true, if one { 320 } else { 640 })]);
+            }
+            wave.push((false, 60_000));
+        }
+        wave.push((false, 200_000));
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 30) as i32 - 1
+        };
+        let mut bytes = Vec::new();
+        for (on, us) in &wave {
+            for _ in 0..us / 4 {
+                bytes.push((if *on { 90 } else { 0 } + noise()) as i8 as u8);
+                bytes.push(noise() as i8 as u8);
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let r = open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let total: u64 = wave.iter().map(|w| u64::from(w.1)).sum();
+        assert!(matches!(&r.kind, Kind::Iq(i) if i.sample_rate == 250_000 && i.samples == bytes.len() as u64 / 2));
+        assert!(r.length_us().abs_diff(total) < 100, "{} for {total}", r.length_us());
+        assert!(!r.bursts.is_empty() && r.bursts[0].start_us.abs_diff(200_000) < 10_000, "{:?}", r.bursts);
+        assert!(r.pulses.iter().filter(|p| p.level).count() >= 24);
+        assert!(r.starts.windows(2).all(|w| w[0] < w[1]));
+        assert!(matches!(&r.kind, Kind::Iq(i) if i.centre_stated && i.rate_stated));
+    }
+
+    /// A file that says nothing about itself is read as 433.92 MHz at 2 MS/s, and says so; the user's
+    /// settings go before that.
+    #[test]
+    fn an_iq_recording_that_does_not_say_its_rate() {
+        // The process number stands in the folder's name: in the file's it would read as a rate.
+        let dir = std::env::temp_dir().join(format!("kat-core-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plain.cs8");
+        std::fs::write(&path, vec![1u8; 1_000_000]).unwrap();
+        let info = |r: Recording| if let Kind::Iq(i) = &r.kind { (i.centre_hz, i.sample_rate, i.centre_stated, i.rate_stated, r.length_us()) } else { panic!() };
+        assert_eq!(info(open(&path).unwrap()), (433_920_000, 2_000_000, false, false, 250_000));
+        let set = IqSettings { centre_hz: 315_000_000, sample_rate: 250_000 };
+        assert_eq!(info(open_as(&path, Some(set)).unwrap()), (315_000_000, 250_000, true, true, 2_000_000));
+        assert!(open_as(&path, Some(IqSettings { sample_rate: 1_000, ..set })).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
