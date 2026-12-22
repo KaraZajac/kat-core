@@ -3,6 +3,25 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.1.0] - 2026-12-22
+
+### Added
+
+- **kat-radio**, KAT's radios as a second library: HackRF, RTL-SDR, Flipper Zero and SoapySDR, hopping, recording
+  and IQ files, with their history. Transmitting is behind the feature `transmit`: a program built without it
+  holds no code that could.
+- `kat_radio::rx::Tap`: a program sees the raw samples on their way in, on the clock of the captures.
+  `LiveRx::at_offset` plays a recording through the same receive path.
+- `recording::LiveRecording`: a recording that grows while a radio listens. `Recording::save_sub` writes one as a
+  Flipper RAW file.
+- `spectrum::LiveSpectrum` (rows of a spectrum as samples come, their level, and whether they are cut off) and
+  `spectrum::trace` (a burst's frequency or level over time).
+- `recording::Burst`: where in the band a burst was (`carrier_hz`), and whether it was read as AM or FM (`path`).
+
+### Changed
+
+- `spectrum::spectrogram` can leave out the spike a receiver has in the middle of its band.
+
 ## [1.0.0] - 2026-12-22
 
 KAT's signal core as a library, for KAT, KAT-GUI and KAT Mobile: the code of KAT 1.61.0 and the fixes after it.

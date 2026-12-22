@@ -138,7 +138,7 @@ pub fn recording_file_name(centre_hz: u32, rate: u32, target_hz: u32, format: Iq
 /// over an existing file. Returns whether it was written.
 pub fn write_recording_sidecar(recording: &Path, centre_hz: u32, rate: u32, target_hz: u32) -> std::io::Result<bool> {
     let name = recording.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let hints = crate::radio::iq_file::parse_name_hints(name);
+    let hints = crate::iq_file::parse_name_hints(name);
     let target = (target_hz != centre_hz).then_some(target_hz);
     if hints.centre == Some(centre_hz) && hints.rate == Some(rate) && hints.target == target {
         return Ok(false);
@@ -225,7 +225,7 @@ mod tests {
     /// `.TXT` is never replaced.
     #[test]
     fn user_named_recordings_get_a_sidecar() {
-        use crate::radio::iq_file::IqFileSpec;
+        use crate::iq_file::IqFileSpec;
         let dir = std::env::temp_dir().join(format!("kat_rec_sidecar_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (lo, rate, target) = (433_670_000, 2_000_000, 433_920_000);

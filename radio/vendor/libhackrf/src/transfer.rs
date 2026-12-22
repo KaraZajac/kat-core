@@ -8,6 +8,7 @@ use num_complex::Complex;
 
 use super::{ffi, HackRf};
 
+#[cfg(feature = "transmit")]
 pub type TransmitCallback = fn(hack_rf: &HackRf, samples: &mut [Complex<i8>], user: &dyn Any);
 pub type ReceiveCallback = fn(hack_rf: &HackRf, samples: &[Complex<i8>], user: &dyn Any);
 
@@ -40,6 +41,7 @@ fn valid_sample_count(transfer: &ffi::HackrfTransfer) -> Option<usize> {
     Some(transfer.valid_length as usize / 2)
 }
 
+#[cfg(feature = "transmit")]
 pub(super) extern "C" fn tx_callback(transfer: *mut ffi::HackrfTransfer) -> i32 {
     if transfer.is_null() {
         return -1;
@@ -152,6 +154,7 @@ mod tests {
         unsafe { drop(Box::from_raw(pctx)) };
     }
 
+    #[cfg(feature = "transmit")]
     #[test]
     fn tx_callback_guards_invalid_transfers_and_panics() {
         assert_eq!(tx_callback(ptr::null_mut()), -1);

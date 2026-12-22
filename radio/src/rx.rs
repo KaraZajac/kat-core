@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use crate::app::RadioEvent;
+use crate::RadioEvent;
 use crate::capture::{Capture, OnAir, RfMeasurement, RfModulation, StoredLevelDuration};
 
 use super::demodulator::LevelDuration;
@@ -81,6 +81,25 @@ pub fn burst_captures(b: &Burst, session: u64, sample_rate: f64) -> Vec<Capture>
     out
 }
 
+/// Raw samples on their way into a receiver's processing, for a program that draws their spectrum
+/// ([`LiveShared::set_tap`]).
+pub struct Samples<'a> {
+    pub bytes: &'a [u8],
+    pub format: IqFormat,
+    pub sample_rate: u32,
+    /// The middle of the band they hold (where the radio is tuned), and the frequency asked for.
+    pub centre_hz: u32,
+    pub target_hz: u32,
+    /// The receive session ([`new_session`]) and the place of the first sample in it: the clock of the
+    /// captures' on-air times.
+    pub session: u64,
+    pub at: u64,
+}
+
+/// Called with every buffer, in the processing thread: it has to be quick (the samples of about 60 ms
+/// come at once), but nothing is lost while it works.
+pub type Tap = Box<dyn FnMut(&Samples) + Send>;
+
 /// State shared between a controller (app thread) and its receive thread(s).
 pub struct LiveShared {
     pub receiving: Arc<AtomicBool>,
@@ -105,6 +124,7 @@ pub struct LiveShared {
     pub hop_pause_dwells: AtomicU32,
     /// App/controller → processing: gains changed, re-learn the noise floor.
     pub floor_reset: AtomicBool,
+    tap: Mutex<Option<Tap>>,
 }
 
 impl LiveShared {
@@ -123,7 +143,13 @@ impl LiveShared {
             hop_failed: AtomicBool::new(false),
             hop_pause_dwells: AtomicU32::new(0),
             floor_reset: AtomicBool::new(false),
+            tap: Mutex::new(None),
         }
+    }
+
+    /// Have every buffer of samples shown to `tap` (None: no longer).
+    pub fn set_tap(&self, tap: Option<Tap>) {
+        *self.tap.lock().unwrap_or_else(|e| e.into_inner()) = tap;
     }
 
     /// Install or clear the hop plan (takes effect in the receive thread).
@@ -199,6 +225,8 @@ const STEP_SAMPLES: usize = 32_768;
 /// Per-receiver processing: pipeline + hopper.
 pub struct LiveRx {
     pub pipeline: RxPipeline,
+    /// Where the target lies in the samples, from their middle.
+    offset_hz: f64,
     hopper: Option<Hopper>,
     hop_gen: u32,
     /// A retune back to the home frequency was requested and hasn't taken effect yet.
@@ -208,13 +236,24 @@ pub struct LiveRx {
     events: Sender<RadioEvent>,
     /// This receive run ([new_session]).
     session: u64,
+    /// Samples processed so far, as the pipeline counts them: without the ones dropped after a
+    /// retune, of which this many are still to come.
+    heard: u64,
+    blank: u64,
 }
 
 impl LiveRx {
     /// Processing for a device delivering `format` at `sample_rate`, tuned (with offset) to `target`.
     pub fn new(sample_rate: u32, format: IqFormat, target: u32, events: Sender<RadioEvent>) -> Self {
+        Self::at_offset(sample_rate, tuning_offset(sample_rate), format, target, events)
+    }
+
+    /// The same for samples with `target` at `offset_hz` from their middle: a recording that is played.
+    /// With 0 nothing is taken for the spike a receiver has there.
+    pub fn at_offset(sample_rate: u32, offset_hz: f64, format: IqFormat, target: u32, events: Sender<RadioEvent>) -> Self {
         Self {
-            pipeline: RxPipeline::new(sample_rate, tuning_offset(sample_rate), target),
+            pipeline: RxPipeline::new(sample_rate, offset_hz, target),
+            offset_hz,
             hopper: None,
             hop_gen: u32::MAX,
             homing: false,
@@ -222,7 +261,32 @@ impl LiveRx {
             sample_rate,
             events,
             session: new_session(),
+            heard: 0,
+            blank: 0,
         }
+    }
+
+    /// Show the samples of `bytes` that count to the tap.
+    fn show(&mut self, bytes: &[u8], shared: &LiveShared) {
+        let bps = self.format.bytes_per_sample();
+        let n = (bytes.len() / bps) as u64;
+        let skip = self.blank.min(n);
+        self.blank -= skip;
+        let target = self.pipeline.frequency();
+        if let Some(tap) = shared.tap.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if skip < n {
+                tap(&Samples {
+                    bytes: &bytes[skip as usize * bps..n as usize * bps],
+                    format: self.format,
+                    sample_rate: self.sample_rate,
+                    centre_hz: (f64::from(target) - self.offset_hz).round().max(0.0) as u32,
+                    target_hz: target,
+                    session: self.session,
+                    at: self.heard,
+                });
+            }
+        }
+        self.heard += n - skip;
     }
 
     fn emit(&self, bursts: Vec<Burst>) {
@@ -299,6 +363,7 @@ impl LiveRx {
     /// Process a buffer received on the current frequency.
     pub fn process(&mut self, bytes: &[u8], shared: &LiveShared) {
         self.sync_control(shared);
+        self.show(bytes, shared);
         let bps = self.format.bytes_per_sample();
         for chunk in bytes.chunks(STEP_SAMPLES * bps) {
             let bursts = self.pipeline.process(chunk, self.format);
@@ -314,8 +379,8 @@ impl LiveRx {
 
     /// The device now delivers `target` (after a retune): drop `blank` settling samples.
     pub fn retuned(&mut self, target: u32, blank: u64, shared: &LiveShared) {
-        let offset = tuning_offset(self.sample_rate);
-        let bursts = self.pipeline.retune(target, offset, blank);
+        let bursts = self.pipeline.retune(target, self.offset_hz, blank);
+        self.blank = blank;
         self.emit(bursts);
         self.homing = false;
         if let Some(h) = self.hopper.as_mut() {
@@ -426,6 +491,100 @@ mod tests {
         }
         assert!(visits.len() >= 10, "hopping stopped: {visits:?}");
         assert!(visits.windows(2).all(|w| w[0] != w[1]), "{visits:?}");
+    }
+
+    /// The tap gets every sample that counts, once and in order, on the clock of the captures' on-air
+    /// times: without the ones dropped after a retune, and with the frequency they were heard on.
+    #[test]
+    fn the_tap_sees_each_sample_on_the_captures_clock() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let shared = LiveShared::new(Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(0)), 433_920_000);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let to = seen.clone();
+        shared.set_tap(Some(Box::new(move |s| {
+            let first = s.bytes.chunks_exact(2).next().map(|b| b[0]);
+            to.lock().unwrap().push((s.at, s.bytes.len() / 2, s.centre_hz, s.target_hz, first));
+        })));
+        let mut live = LiveRx::new(2_000_000, IqFormat::Cs8, 433_920_000, tx);
+        let block = |v: u8| vec![v; 2 * 5_000];
+        live.process(&block(1), &shared);
+        live.process(&block(2), &shared);
+        live.retuned(315_000_000, 7_000, &shared);
+        shared.home.store(315_000_000, Ordering::SeqCst);
+        live.process(&block(3), &shared); // dropped whole
+        live.process(&block(4), &shared); // its first 2000 samples dropped
+        live.process(&block(5), &shared);
+        shared.set_tap(None);
+        live.process(&block(6), &shared);
+        let (a, b) = (433_670_000, 314_750_000);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (0, 5_000, a, 433_920_000, Some(1)),
+                (5_000, 5_000, a, 433_920_000, Some(2)),
+                (10_000, 3_000, b, 315_000_000, Some(4)),
+                (13_000, 5_000, b, 315_000_000, Some(5)),
+            ]
+        );
+    }
+
+    /// What a radio hears grows into the recording the same samples open to as a file.
+    #[test]
+    fn a_live_recording_is_what_the_file_opens_to() {
+        use kat_core::recording::{open, LiveRecording};
+        let sub = std::path::Path::new("../IMPORTS/ford/2016_ford_escape_rs2_l2_u2_t2_p2.sub");
+        if !sub.exists() {
+            eprintln!("Skip: {} not found", sub.display());
+            return;
+        }
+        // The first two presses, a carrier 40 kHz above the target, with a little noise.
+        let presses = open(sub).unwrap();
+        let end = presses.presses[1].end_us + 150_000;
+        let (rate, target) = (2_000_000u32, 433_920_000u32);
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 30) as f32 - 1.5
+        };
+        let table: Vec<(f32, f32)> = (0..200).map(|i| (i as f32 / 200.0 * std::f32::consts::TAU).sin_cos()).collect();
+        let mut bytes = Vec::new();
+        // The target is 250 kHz above the middle of the band, the carrier 290 kHz: 29 turns in 200 samples.
+        for i in 0..(end * 2) as usize {
+            let on = presses.pulses[presses.pulse_at(i as u64 / 2).unwrap()].level;
+            let (sin, cos) = table[(i * 29) % 200];
+            let a = if on { 60.0 } else { 0.0 };
+            bytes.push((a * cos + noise()).round() as i8 as u8);
+            bytes.push((a * sin + noise()).round() as i8 as u8);
+        }
+        let dir = std::env::temp_dir().join(format!("kat-radio-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kat_433670000Hz_2000000sps_rx433920000Hz.cs8");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = LiveShared::new(Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(0)), target);
+        let mut radio = LiveRx::new(rate, IqFormat::Cs8, target, tx);
+        let mut live = LiveRecording::new("Live", target);
+        for block in bytes.chunks(262_144) {
+            radio.process(block, &shared);
+        }
+        radio.finish();
+        for event in rx.try_iter() {
+            if let RadioEvent::SignalCaptured(c) = event {
+                live.hear(c, 0, None);
+            }
+        }
+        let live = live.recording();
+        let frames = |r: &kat_core::recording::Recording| {
+            r.frames.iter().map(|f| (f.protocol.clone(), f.signal.data, f.start_us, f.end_us)).collect::<Vec<_>>()
+        };
+        assert!(file.frames.len() >= 6 && file.presses.len() == 2, "{} frames", file.frames.len());
+        assert_eq!(frames(live), frames(&file));
+        assert_eq!(live.presses, file.presses);
+        assert_eq!(live.bursts.iter().map(|b| (b.start_us, b.frame)).collect::<Vec<_>>(), file.bursts.iter().map(|b| (b.start_us, b.frame)).collect::<Vec<_>>());
+        assert!(live.bursts.iter().all(|b| b.carrier_hz.unwrap().abs_diff(target + 40_000) < 2_000));
     }
 
     #[test]

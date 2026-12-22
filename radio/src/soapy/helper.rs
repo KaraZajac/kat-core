@@ -4,7 +4,7 @@
 
 use super::ffi::{Device, Range, Soapy, OVERFLOW, TIMEOUT};
 use super::protocol::{self, Command, Listing, Ready, ERROR, IQ, READY, TUNE_FAILED};
-use crate::radio::rx::lo_for;
+use crate::rx::lo_for;
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
 
@@ -30,7 +30,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("find") => find(),
         Some("rx") => rx(&args[1..]),
         _ => {
-            eprintln!("usage: kat {} find | rx <Hz> <dB|auto> <key=value>…", super::HELPER_FLAG);
+            eprintln!("usage: {} find | rx <Hz> <dB|auto> <key=value>…", super::HELPER_FLAG);
             2
         }
     }

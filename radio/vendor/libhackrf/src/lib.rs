@@ -14,7 +14,9 @@ pub mod util;
 
 use error::{HackrfError, Result};
 use ffi::SerialNumber;
-use transfer::{rx_callback, tx_callback, ReceiveCallback, TransferContext, TransmitCallback};
+use transfer::{rx_callback, ReceiveCallback, TransferContext};
+#[cfg(feature = "transmit")]
+use transfer::{tx_callback, TransmitCallback};
 
 pub mod exports {
     pub use num_complex;
@@ -276,6 +278,7 @@ impl HackRf {
     }
 
     /// Transmit variable gain amplifier. Range 0-47 (step 1dB).
+    #[cfg(feature = "transmit")]
     pub fn set_txvga_gain(&self, gain: u32) -> Result<()> {
         unsafe { HackrfError::from_id(ffi::hackrf_set_txvga_gain(self.device(), gain)) }
     }
@@ -290,11 +293,13 @@ impl HackRf {
     }
 
     /// Starts transmitting samples from the device.
+    #[cfg(feature = "transmit")]
     pub fn start_tx(&self, callback: TransmitCallback, user_data: impl Any) -> Result<()> {
         self.start_transfer::<TransmitCallback>(true, callback, Box::new(user_data))
     }
 
     /// Stops the current transmit operation.
+    #[cfg(feature = "transmit")]
     pub fn stop_tx(&self) -> Result<()> {
         // Stop first: libhackrf cancels the transfers and waits for them, so the callback can no
         // longer run when the context is freed.
@@ -391,6 +396,10 @@ unsafe fn drop_transfer_context<Callback>(ctx: *mut c_void) {
     }
 }
 
+/// HACKRF_ERROR_INVALID_PARAM: without the feature `transmit` there is nothing to start.
+#[cfg(not(feature = "transmit"))]
+const NO_TRANSMIT: std::ffi::c_int = -2;
+
 fn start_stream_ffi(inner: &HackRfInner, is_tx: bool, ctx: *mut c_void) -> std::ffi::c_int {
     #[cfg(test)]
     if let Some(h) = &inner.hooks {
@@ -401,12 +410,12 @@ fn start_stream_ffi(inner: &HackRfInner, is_tx: bool, ctx: *mut c_void) -> std::
         let f = if is_tx { &h.start_tx } else { &h.start_rx };
         return f.as_ref().map_or(0, |cb| cb(inner.device, ctx));
     }
-    unsafe {
-        if is_tx {
-            ffi::hackrf_start_tx(inner.device, tx_callback, ctx)
-        } else {
-            ffi::hackrf_start_rx(inner.device, rx_callback, ctx)
-        }
+    match is_tx {
+        #[cfg(feature = "transmit")]
+        true => unsafe { ffi::hackrf_start_tx(inner.device, tx_callback, ctx) },
+        #[cfg(not(feature = "transmit"))]
+        true => NO_TRANSMIT,
+        false => unsafe { ffi::hackrf_start_rx(inner.device, rx_callback, ctx) },
     }
 }
 
@@ -420,12 +429,12 @@ fn stop_stream_ffi(inner: &HackRfInner, is_tx: bool) -> std::ffi::c_int {
         let f = if is_tx { &h.stop_tx } else { &h.stop_rx };
         return f.as_ref().map_or(0, |cb| cb(inner.device));
     }
-    unsafe {
-        if is_tx {
-            ffi::hackrf_stop_tx(inner.device)
-        } else {
-            ffi::hackrf_stop_rx(inner.device)
-        }
+    match is_tx {
+        #[cfg(feature = "transmit")]
+        true => unsafe { ffi::hackrf_stop_tx(inner.device) },
+        #[cfg(not(feature = "transmit"))]
+        true => NO_TRANSMIT,
+        false => unsafe { ffi::hackrf_stop_rx(inner.device) },
     }
 }
 
@@ -516,6 +525,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "transmit")]
     #[test]
     fn stop_frees_only_matching_transfer_and_second_start_refuses() {
         let (h, hooks) = HackRf::mock_for_test();
@@ -540,6 +550,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "transmit")]
     #[test]
     fn drop_while_streaming_stops_before_closing_and_refuses_callback_handle_start() {
         let (h, hooks) = HackRf::mock_for_test();

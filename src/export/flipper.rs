@@ -225,7 +225,7 @@ impl std::fmt::Display for RawDamage {
 /// The longest pulse the Flipper's file reader passes to its decoders (µs,
 /// `SUBGHZ_FILE_ENCODER_DURATION_MAX`): a longer value is cut to it. In the files this matters for
 /// a pulse and a log line's tick count ran together into one number (`-134385011`).
-const RAW_DURATION_MAX: i64 = 1_000_000;
+pub(crate) const RAW_DURATION_MAX: i64 = 1_000_000;
 
 /// The values of one `RAW_Data` line (`rest` = the text after the key), read the way the Flipper's
 /// file worker reads them (`subghz_file_encoder_worker_data_parse`, one `strint_to_int32(…, 10)`

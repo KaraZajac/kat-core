@@ -30,14 +30,13 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::app::RadioEvent;
+use crate::RadioEvent;
 
-use super::demodulator::LevelDuration;
 use super::devices::FoundRadio;
 use super::dsp::IqFormat;
 use super::hopper::HopPlan;
 use super::recorder::{RecordingStatus, RecordingSummary};
-use super::rx::{LiveRx, LiveShared};
+use super::rx::{LiveRx, LiveShared, Tap};
 use protocol::{Command, Listing, Ready, ERROR, IQ, READY, TUNE_FAILED};
 
 /// The first argument that makes KAT the SoapySDR helper.
@@ -231,12 +230,6 @@ impl SoapyController {
         Ok(())
     }
 
-    /// No-op: KAT receives with SoapySDR radios only.
-    pub fn transmit(&mut self, _signal: &[LevelDuration], _frequency: u32) -> Result<()> {
-        tracing::warn!("Transmit not available – SoapySDR radios are receive-only in KAT");
-        Ok(())
-    }
-
     /// The gain in dB: KAT's VGA setting, taken into the radio's range.
     pub fn set_gain(&mut self, gain: u32) -> Result<()> {
         *self.gain.lock().unwrap_or_else(|e| e.into_inner()) = Some(f64::from(gain));
@@ -280,6 +273,11 @@ impl SoapyController {
 
     pub fn recording_status(&self) -> Option<RecordingStatus> {
         self.live.recording_status()
+    }
+
+    /// Have every buffer of samples shown to `tap` ([`LiveShared::set_tap`]).
+    pub fn set_tap(&mut self, tap: Option<Tap>) {
+        self.live.set_tap(tap);
     }
 
     pub fn take_ended_recording(&mut self) -> Option<RecordingSummary> {

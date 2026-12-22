@@ -174,7 +174,10 @@ pub fn discover(kinds: &[RadioKind], flipper_port: Option<&str>) -> Discovery {
     let mut d = Discovery::default();
     for kind in RadioKind::ALL.into_iter().filter(|k| kinds.contains(k)) {
         let (found, problem) = match kind {
+            #[cfg(feature = "hackrf")]
             RadioKind::HackRf => super::hackrf::find_devices(),
+            #[cfg(not(feature = "hackrf"))]
+            RadioKind::HackRf => (Vec::new(), Some("this program was built without HackRF support".to_string())),
             RadioKind::RtlSdr => super::rtlsdr::find_devices(),
             RadioKind::Flipper => super::flipper::find_devices(flipper_port),
             RadioKind::Soapy => super::soapy::find_devices(),

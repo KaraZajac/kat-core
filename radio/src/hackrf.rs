@@ -12,14 +12,15 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
-use crate::app::RadioEvent;
+use crate::RadioEvent;
 
+#[cfg(feature = "transmit")]
 use super::demodulator::LevelDuration;
 use super::devices::FoundRadio;
 use super::dsp::IqFormat;
 use super::hopper::HopPlan;
 use super::recorder::{RecordingStatus, RecordingSummary};
-use super::rx::{lo_for, LiveRx, LiveShared};
+use super::rx::{lo_for, LiveRx, LiveShared, Tap};
 
 /// Sample rate for HackRF (2 MHz is good for keyfob signals)
 const SAMPLE_RATE: u32 = 2_000_000;
@@ -135,9 +136,9 @@ impl HackRfController {
         self.hackrf_available
     }
 
-    /// HackRF supports transmit.
+    /// Whether this program can transmit with it (feature `transmit`).
     pub fn supports_tx(&self) -> bool {
-        true
+        cfg!(feature = "transmit")
     }
 
     /// Start receiving at the specified frequency
@@ -213,6 +214,7 @@ impl HackRfController {
     }
 
     /// Transmit a signal: OOK or 2-FSK per `settings.modulation`, at `settings`' TX power.
+    #[cfg(feature = "transmit")]
     pub fn transmit(
         &mut self,
         signal: &[LevelDuration],
@@ -653,6 +655,11 @@ impl HackRfController {
         self.live.recording_status()
     }
 
+    /// Have every buffer of samples shown to `tap` ([`LiveShared::set_tap`]).
+    pub fn set_tap(&mut self, tap: Option<Tap>) {
+        self.live.set_tap(tap);
+    }
+
     /// A recording that ended because RX stopped (reported once).
     pub fn take_ended_recording(&mut self) -> Option<RecordingSummary> {
         self.live.ended_recording.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -661,11 +668,13 @@ impl HackRfController {
 
 /// Shared state for TX callback: the sample stream, also held by the transmitting thread, which
 /// watches its progress.
+#[cfg(feature = "transmit")]
 struct TxState {
     stream: Arc<super::tx::TxStream>,
 }
 
 /// TX callback function for libhackrf: hand out the next samples (zeros once they run out).
+#[cfg(feature = "transmit")]
 fn tx_callback(
     _hackrf: &libhackrf::HackRf,
     buffer: &mut [num_complex::Complex<i8>],
@@ -678,17 +687,21 @@ fn tx_callback(
 
 /// HackRF baseband filter for TX: 1.75 MHz (±875 kHz) passes the waveform on its 500 kHz digital
 /// offset (± at most 47.6 kHz deviation) and attenuates the DAC images 1.5 MHz away.
+#[cfg(feature = "transmit")]
 const TX_BASEBAND_FILTER_HZ: u32 = 1_750_000;
 /// After the last sample has left the host, the HackRF still holds up to its 32 KB USB buffer
 /// (≈ 8 ms at 2 MS/s); wait this long before stopping.
+#[cfg(feature = "transmit")]
 const TX_DRAIN_MS: u64 = 25;
 /// Slack on top of the signal's air time before a transmission counts as stuck.
+#[cfg(feature = "transmit")]
 const TX_TIMEOUT_SLACK_MS: u64 = 2_000;
 
 /// Transmit a signal via HackRF: the LO sits `TX_LO_OFFSET_HZ` below `frequency` and the
 /// waveform (OOK or 2-FSK, `generate_tx_iq`) is shifted up digitally, so the LO leakage stays out
 /// of the receiver's channel. Returns once the last sample is on air (tracked through the TX
 /// callback, with a timeout), not after a fixed sleep.
+#[cfg(feature = "transmit")]
 fn transmit_signal_hackrf(
     signal: &[LevelDuration],
     frequency: u32,
@@ -837,12 +850,16 @@ mod rx_tests {
         assert!(ctl.take_ended_recording().is_none());
 
         ctl.start_receiving(868_350_000).unwrap();
-        let tx_settings = crate::radio::tx::TxSettings {
-            modulation: crate::radio::preset::TxModulation::Ook,
-            vga_gain: 20,
-            amp: false,
-        };
-        ctl.transmit(&[], 868_350_000, &tx_settings).unwrap();
+        #[cfg(feature = "transmit")]
+        {
+            // Simulated: `hackrf_available` is false above.
+            let tx_settings = crate::tx::TxSettings {
+                modulation: crate::preset::TxModulation::Ook,
+                vga_gain: 20,
+                amp: false,
+            };
+            ctl.transmit(&[], 868_350_000, &tx_settings).unwrap();
+        }
         ctl.stop_receiving().unwrap();
 
         // Simulate RX thread exiting on its own without stop_receiving(), then restarting RX.
@@ -880,8 +897,8 @@ mod rx_tests {
     #[test]
     #[ignore]
     fn hackrf_hopping_live() {
-        use crate::radio::hopper::{format_mhz, parse_frequency_list, HopPlan, DECODE_PAUSE_DWELLS, DEFAULT_HOP_FREQUENCIES};
-        use crate::radio::LevelDuration;
+        use crate::hopper::{format_mhz, parse_frequency_list, HopPlan, DECODE_PAUSE_DWELLS, DEFAULT_HOP_FREQUENCIES};
+        use crate::LevelDuration;
         use std::collections::BTreeMap;
         use std::time::{Duration, Instant};
         let _ = tracing_subscriber::fmt()
@@ -894,7 +911,7 @@ mod rx_tests {
         let secs: f64 = env("KAT_HOP_SECS").and_then(|v| v.parse().ok()).unwrap_or(20.0);
         let dwell: u32 = env("KAT_HOP_DWELL").and_then(|v| v.parse().ok()).unwrap_or(100);
         let home =
-            env("KAT_HOP_HOME").and_then(|v| crate::radio::iq_file::parse_frequency_arg(&v)).unwrap_or(433_920_000);
+            env("KAT_HOP_HOME").and_then(|v| crate::iq_file::parse_frequency_arg(&v)).unwrap_or(433_920_000);
         let plan = match env("KAT_HOP_LIST").as_deref() {
             Some("off") => None,
             Some(list) => Some(HopPlan::new(parse_frequency_list(list).expect("hop list"), dwell)),
@@ -962,7 +979,6 @@ mod rx_tests {
                         eprintln!("{now:7.3} s RX ERROR: {e}");
                     }
                     RadioEvent::Notice(text) => eprintln!("{now:7.3} s {text}"),
-                    RadioEvent::StateChanged(_) => {}
                 }
             }
             std::thread::sleep(Duration::from_millis(1));

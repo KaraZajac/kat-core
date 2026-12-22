@@ -14,3 +14,7 @@ doctest = false
 
 [dependencies.num-complex]
 version = "0.4.6"
+
+[features]
+# KAT: transmitting. Without it nothing here refers to libhackrf's transmit functions.
+transmit = []

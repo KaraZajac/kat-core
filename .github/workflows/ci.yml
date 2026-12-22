@@ -1,7 +1,7 @@
-# Build and test kat-core on every push and pull request.
+# Build and test kat-core and kat-radio on every push and pull request.
 # The tests decode the recordings in IMPORTS and compare every field with testdata/imports_decodes.txt
-# (`imports_decode_golden`), so a decoder regression fails here. The programs' own tests run in their
-# repositories.
+# (`imports_decode_golden`), so a decoder regression fails here. No test opens a radio. The programs' own
+# tests run in their repositories.
 name: CI
 
 on:
@@ -16,11 +16,7 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -28,15 +24,70 @@ jobs:
       - name: Fetch the recordings
         run: git submodule update --init --checkout --depth 1 IMPORTS
 
+      - name: Install native libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libhackrf-dev libusb-1.0-0-dev
+
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build without options
-        run: cargo check --locked
+        run: |
+          cargo check --locked
+          cargo check --locked -p kat-radio --no-default-features
 
-      - name: Test
+      - name: Test kat-core
         run: cargo test --locked --all-features
+
+      - name: Test kat-radio
+        run: cargo test --locked -p kat-radio --all-features
+
+      - name: Lint and test the vendored libhackrf
+        run: |
+          cargo clippy -p libhackrf --locked --all-targets --all-features -- -D warnings
+          cargo clippy -p libhackrf --locked --all-targets -- -D warnings
+          cargo test -p libhackrf --locked --all-features
+
+      # The vendored RTL-SDR driver: its ported tuner drivers against librtlsdr's I2C traces.
+      - name: Test the RTL-SDR driver
+        run: cargo test --locked -p rtl-sdr-rs --features rtl-sdr-rs/gpl-tuners
+
+  # Windows x64 with MSYS2's UCRT64 environment, which packages Rust, libusb and the HackRF library: what KAT
+  # is built with.
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch the recordings
+        shell: bash
+        run: git submodule update --init --checkout --depth 1 IMPORTS
+
+      - name: Install MSYS2 with Rust, libusb and the HackRF library
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            toolchain:p
+            rust:p
+            pkgconf:p
+            libusb:p
+            hackrf:p
+
+      - name: Test kat-core
+        run: cargo test --locked --all-features
+
+      - name: Test kat-radio
+        run: cargo test --locked -p kat-radio --all-features
+
+      - name: Test the vendored libhackrf
+        run: cargo test -p libhackrf --locked --all-features

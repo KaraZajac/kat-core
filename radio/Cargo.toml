@@ -1,0 +1,51 @@
+[package]
+name = "kat-radio"
+version = "1.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "The radios of KAT, the Keyfob Analysis Toolkit: HackRF, RTL-SDR, Flipper Zero and SoapySDR, heard through kat-core's receive pipeline"
+repository = "https://github.com/KaraZajac/kat-core"
+# KAT's own files are BSD-3-Clause. vendor/libhackrf is MIT; vendor/rtl-sdr-rs is MPL-2.0, its tuner
+# drivers behind the feature gpl-tuners GPL-2.0-or-later.
+license = "BSD-3-Clause AND MIT AND MPL-2.0 AND GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+kat-core = { path = ".." }
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+num-complex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+# Vendored with an ARM fix: c_char is u8 on ARM, so the upstream transmute fails. It links the system's
+# libhackrf.
+libhackrf = { path = "vendor/libhackrf", optional = true }
+# Vendored from rtl-sdr-rs 0.3.1: more tuners (feature gpl-tuners), and an unknown tuner is an error
+# instead of a panic.
+rtl-sdr-rs = { path = "vendor/rtl-sdr-rs", default-features = false }
+# A Flipper Zero as the radio: its USB console (CDC serial). No default features: libudev (USB
+# details on Linux) would need its headers to build; the port is found under /dev/serial/by-id.
+serialport = { version = "4.10.1", default-features = false }
+# SoapySDR radios (receive): the helper loads the system's libSoapySDR at run time, so a program
+# neither links it nor needs it installed (src/soapy).
+libloading = "0.8"
+
+[dev-dependencies]
+kat-core = { path = "..", features = ["testing"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[features]
+default = ["hackrf"]
+# HackRF support, which needs the system's libhackrf to build.
+hackrf = ["dep:libhackrf"]
+# Transmitting with a HackRF or a Flipper Zero. A program built without it holds no code that could.
+transmit = ["libhackrf?/transmit"]
+# RTL-SDR dongles with an E4000, FC0012, FC0013 or FC2580 tuner (drivers ported from librtlsdr). Those
+# drivers are GPL-2.0-or-later, so a program built with them is distributed under the GPL; without them
+# R820T, R820T2 and R828D dongles are read.
+gpl-tuners = ["rtl-sdr-rs/gpl-tuners"]

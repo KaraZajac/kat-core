@@ -10,7 +10,7 @@
 //!
 //! Fast tests (normal suite) use few trials; the `#[ignore]`d `sweep_*` tests print the tables in
 //! `docs/radio.md`. Run them in release:
-//! `cargo test --release --offline sweep_ -- --ignored --nocapture --test-threads 1`
+//! `cargo test --release -p kat-radio sweep_ -- --ignored --nocapture --test-threads 1`
 
 use super::demodulator::{Demodulator, FmDemodulator, LevelDuration};
 use super::dsp::IqFormat;
@@ -261,7 +261,7 @@ fn case(path: &str, proto: &'static str) -> Case {
 }
 
 fn kia_v5() -> Case {
-    case("IMPORTS/kia-hyundai/kia_v5_x20.sub", "Kia V5")
+    case("../IMPORTS/kia-hyundai/kia_v5_x20.sub", "Kia V5")
 }
 /// Honda Static: no IMPORTS capture holds a frame of it, so the fields come from the one decode
 /// `Lock_honda.sub` gave until Honda Static's bit-reversed pass checked the checksum (a Honda V5
@@ -282,13 +282,13 @@ fn honda_static() -> Case {
     Case { proto: "Honda Static", freq: 433_657_070, truth, serial: 0xB7823A8 }
 }
 fn kia_v3() -> Case {
-    case("IMPORTS/kia-hyundai/kia3_5cl_5op_5tr.sub", "Kia V3")
+    case("../IMPORTS/kia-hyundai/kia3_5cl_5op_5tr.sub", "Kia V3")
 }
 fn ford_v0() -> Case {
-    case("IMPORTS/ford/2008_focus_lock.sub", "Ford V0")
+    case("../IMPORTS/ford/2008_focus_lock.sub", "Ford V0")
 }
 fn kia_v1() -> Case {
-    case("IMPORTS/kia-hyundai/kiav1_5cl_5op.sub", "Kia V1")
+    case("../IMPORTS/kia-hyundai/kiav1_5cl_5op.sub", "Kia V1")
 }
 
 fn decodes_as(pairs: &[LevelDuration], c: &Case) -> bool {
@@ -505,7 +505,7 @@ fn burst_names(bursts: &[Burst], freq: u32) -> Vec<(String, DecodedSignal)> {
 #[test]
 fn short_pulses_between_long_lows_survive() {
     crate::protocols::keys::load_keystore_from_embedded();
-    let (freq, raw) = import_sub_raw(Path::new("IMPORTS/stellantis-us/2006_chrysler_pt_cruiser_close.sub")).unwrap();
+    let (freq, raw) = import_sub_raw(Path::new("../IMPORTS/stellantis-us/2006_chrysler_pt_cruiser_close.sub")).unwrap();
     // The file's frames, split at its silences (≥ 50 ms).
     let mut frames: Vec<Vec<LevelDuration>> = vec![Vec::new()];
     for p in &raw {
@@ -535,7 +535,7 @@ fn short_pulses_between_long_lows_survive() {
 #[test]
 fn held_fob_frames_across_the_cut_decode() {
     crate::protocols::keys::load_keystore_from_embedded();
-    let (freq, raw) = import_sub_raw(Path::new("IMPORTS/kia-hyundai/kiav1_5cl_5op.sub")).unwrap();
+    let (freq, raw) = import_sub_raw(Path::new("../IMPORTS/kia-hyundai/kiav1_5cl_5op.sub")).unwrap();
     let truth: Vec<LevelDuration> = raw.iter().map(|p| LevelDuration::new(p.level, p.duration_us)).collect();
     let spec = Spec { fs: 250_000.0, tune: 0.0, ..Spec::live(Modu::Ook, 10e3, 25.0) };
     let iq = synth(&truth, &spec, &mut seed(5));
@@ -810,10 +810,10 @@ fn other_sample_rates_decode() {
 }
 
 /// Decodes from captures that came through the radio event channel.
-fn decodes_from_events(rx: &std::sync::mpsc::Receiver<crate::app::RadioEvent>, c: &Case) -> usize {
+fn decodes_from_events(rx: &std::sync::mpsc::Receiver<crate::RadioEvent>, c: &Case) -> usize {
     let mut n = 0;
     while let Ok(ev) = rx.try_recv() {
-        if let crate::app::RadioEvent::SignalCaptured(cap) = ev {
+        if let crate::RadioEvent::SignalCaptured(cap) = ev {
             let pairs: Vec<LevelDuration> = cap.raw_pairs.iter().map(|p| LevelDuration::new(p.level, p.duration_us)).collect();
             assert_eq!(cap.frequency, c.freq, "capture tagged with the target frequency");
             if decodes_as(&pairs, c) {
@@ -945,7 +945,7 @@ fn air_modulation(protocol: &str, preset_is_fsk: bool) -> RfModulation {
 /// `max_decodes` limits the work to the first decodes (fast suite). Returns (expected, got).
 fn real_timings(rel: &str, snr: f64, fs: f64, max_decodes: usize, minimal: bool) -> (Vec<String>, Vec<String>) {
     crate::protocols::keys::load_keystore_from_embedded();
-    let path = Path::new("IMPORTS").join(rel);
+    let path = Path::new("../IMPORTS").join(rel);
     let text = std::fs::read_to_string(&path).unwrap();
     let preset_fsk = text.lines().any(|l| l.starts_with("Preset:") && (l.contains("FSK") || l.contains("Custom")));
     let (freq, raw) = import_sub_raw(&path).unwrap();
@@ -1009,7 +1009,7 @@ fn same_decodes(expected: &[String], got: &[String]) -> bool {
 /// Real pulse timings (AM and FM protocols) survive the air + pipeline at moderate SNR.
 #[test]
 fn imports_real_timings_decode() {
-    if !Path::new("IMPORTS").exists() {
+    if !Path::new("../IMPORTS").exists() {
         eprintln!("Skip: IMPORTS not found");
         return;
     }
@@ -1389,156 +1389,6 @@ fn sweep_imports_real_timings() {
     println!("files identical: {n_ok}/{}; decodes found {n_got}/{n_exp}", files.len());
 }
 
-/// Real recordings: rtl_433's public test files (`git clone https://github.com/merbanan/rtl_433_tests`;
-/// point `KAT_RTL433_TESTS` at its `tests` directory, default `rtl_433_tests/tests`). Skipped when
-/// absent. Checks the decodes KAT gets from them (HCS200 remotes 95–125 kHz off at the edge of a
-/// 250 kS/s recording among them; the Audiovox PRO-OE3B, whose carrier drifts and is pulled at
-/// every key-on, as often as rtl_433's .json lists it) and, for remotes without a KAT decoder, that
-/// the burst is found at the carrier's real offset (Chrysler up to 384 kHz off; HCS361 behind
-/// 87 ms of dead zero bytes and a settling receiver) with clean pulses, and Elero's 13 µs GFSK
-/// symbols come out on the FM path.
-#[test]
-#[ignore]
-fn rtl433_recordings_decode() {
-    let root = std::path::PathBuf::from(std::env::var("KAT_RTL433_TESTS").unwrap_or_else(|_| "rtl_433_tests/tests".into()));
-    if !root.join("Microchip/HCS200/01").is_dir() {
-        eprintln!("Skip: rtl_433 test recordings not found at {}", root.display());
-        return;
-    }
-    crate::protocols::keys::load_keystore_from_embedded();
-    // rtl_433 recordings without a rate in the name are 250 kS/s.
-    let rate_of = |f: &str| super::iq_file::parse_name_hints(f).rate.is_none().then_some(250_000);
-    // (file, protocol, data): one line per expected distinct decode.
-    let expected: &[(&str, &str, &str)] = &[
-        ("Microchip/HCS200/01/g001-BTN1_433.92M_250k.cu8", "KeeLoq (Magic_3)", "1DB4F14A8490B004"),
-        ("Microchip/HCS200/01/g002-BTN1_433.92M_250k.cu8", "KeeLoq (Magic_3)", "2F9DE53C8490B004"),
-        ("Microchip/HCS200/01/g003-BTN1_433.92M_250k.cu8", "KeeLoq (Magic_3)", "CE93E10B8490B004"),
-        ("Microchip/HCS200/01/g004-BTN1_433.92M_250k.cu8", "KeeLoq (Magic_3)", "2419211B8490B004"),
-        ("Microchip/HCS200/01/g006-BTN2_433.92M_250k.cu8", "KeeLoq (Magic_3)", "28C983D18490B002"),
-        ("Microchip/HCS200/01/g007-BTN2_433.92M_250k.cu8", "KeeLoq (Magic_3)", "26A38E018490B002"),
-        ("Microchip/HCS200/01/g008-BTN2_433.92M_250k.cu8", "KeeLoq (Magic_3)", "C6779F488490B002"),
-        ("Microchip/HCS200/01/g009-BTN2_433.92M_250k.cu8", "KeeLoq (Magic_3)", "E6BECB2C8490B002"),
-        ("Microchip/HCS200/01/g012-BTN3_433.92M_250k.cu8", "KeeLoq (Magic_3)", "EF48E8168490B009"),
-        ("Microchip/HCS200/01/g014-BTN3_433.92M_250k.cu8", "KeeLoq (Magic_3)", "2F5D55588490B009"),
-        ("Microchip/HCS200/01/g019-BTN1-BOK_433.92M_250k.cu8", "KeeLoq (Magic_3)", "DA45C57F8490B004"),
-        ("Microchip/HCS200/01/g020-BTN1-BOK_433.92M_250k.cu8", "KeeLoq (Magic_3)", "C37C30438490B004"),
-        ("fordremote/01/ford-unlock001.cu8", "Ford V0", "55FFAFFE7FA7B763"),
-        ("fordremote/01/ford-unlock002.cu8", "Ford V0", "559ECE9F1EC660D6"),
-        ("fordremote/01/ford-lock003.cu8", "Ford V0", "559ECE9F1E9661D6"),
-        ("fordremote/01/ford-lock004.cu8", "Ford V0", "55FAAAFB7AF2B26E"),
-        ("fordremote/01/ford-boot005.cu8", "Ford V0", "5594C49514FC6FDC"),
-        ("fordremote/01/ford-boot006.cu8", "Ford V0", "55FAAAFB7A92B26C"),
-        ("honda_remote/01/hondacar-bootunlock.cu8", "Honda V0", "F09AF01924A5AA0D"),
-        ("honda_remote/01/hondacar-lock2.cu8", "Honda V0", "F09A101924A5CA97"),
-        ("honda_remote/01/hondacar-unlock.cu8", "Honda V0", "F09A701924A52AC3"),
-        ("general_motors/ABO1502T/01/g001_314.9M_250k.cu8", "GM", "FF4BE2DB3B73EA00"),
-        ("general_motors/ABO1502T/01/g002_314.9M_250k.cu8", "GM", "FF4BF1DB3B73EA00"),
-        ("general_motors/ABO1502T/01/g006_314.9M_250k.cu8", "GM", "FF4BD3DB3B73EA00"),
-        ("general_motors/ABO1502T/01/g007_314.9M_250k.cu8", "GM", "FF4BC4DB3B73EA00"),
-        ("general_motors/ABO1502T/01/lock_unlock_314.9M_250k.cu8", "GM", "FF4B1FDB3B73EA6E"),
-        ("hyundai_remote/01/gfile002.cu8", "Kia V3", "BCDE8BF6B1EE2006"),
-        ("hyundai_remote/01/gfile004.cu8", "Kia V3", "F06A6058B1EE2006"),
-        ("hyundai_remote/01/gfile007.cu8", "Kia V3", "1D6C448CB1EE2006"),
-        ("hyundai_remote/01/gfile008.cu8", "Kia V3", "F382F660B1EE2006"),
-        ("compustar/1wg3r/01/lock_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A7F00F"),
-        ("compustar/1wg3r/01/lock_start_long_press_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A7E619"),
-        ("compustar/1wg3r/01/secondary_mode_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A77887"),
-        ("compustar/1wg3r/01/secondary_mode_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A77B84"),
-        ("compustar/1wg3r/01/secondary_mode_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A77D82"),
-        ("compustar/1wg3r/01/trunk_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A7FD02"),
-        ("compustar/1wg3r/01/unlock_433.92M_250k.cu8", "Compustar-1WG3R", "4F5A7F807"),
-        // The end marker's LOW measures 492–496 µs here: after a last bit 1 the references' C
-        // reads it as that bit's LOW and loses the frame (`off`, `brighter`).
-        ("feron/01/feron_1a2b_off_433.92M_250k.cu8", "Feron", "1A2B847B"),
-        ("feron/01/feron_1a2b_on_433.92M_250k.cu8", "Feron", "1A2B857A"),
-        ("feron/01/feron_c0de_brighter_433.92M_250k.cu8", "Feron", "C0DE8679"),
-        // A stream without the C's header (the stream reader); not Ford V3, below.
-        ("revers/rb2/01/revers_rb2_012345_433.92M_250k.cu8", "Revers_RB2", "FFFFFFFF048D1600"),
-        ("revers/rb2/01/revers_rb2_3abcde_433.92M_250k.cu8", "Revers_RB2", "FFFFFFFFEAF37A00"),
-        ("secplus/v1/g008_315.05M_250k.cu8", "Security+ 1.0", "6E1634218A51C798"),
-    ];
-    // (file, protocol): a name the recording must not get.
-    let never: &[(&str, &str)] = &[
-        ("revers/rb2/01/revers_rb2_012345_433.92M_250k.cu8", "Ford V3"),
-        ("revers/rb2/01/revers_rb2_3abcde_433.92M_250k.cu8", "Ford V3"),
-    ];
-    // (file, protocol, decodes): as many as rtl_433's .json has.
-    let counts: &[(&str, &str, usize)] = &[
-        ("audiovox/PRO-OE3B/01/lock_303.3M_250k.cu8", "Audiovox-PROOE3B", 3),
-        ("audiovox/PRO-OE3B/01/option_303.3M_250k.cu8", "Audiovox-PROOE3B", 10),
-        ("audiovox/PRO-OE3B/01/unlock_303.3M_250k.cu8", "Audiovox-PROOE3B", 13),
-    ];
-    let mut reg = ProtocolRegistry::new();
-    let mut missing = Vec::new();
-    // The corpus may be a subset (KAT's REFERENCES copy has some of the folders): absent files
-    // are skipped.
-    let have = |f: &str| root.join(f).is_file();
-    for &(file, proto, n) in counts.iter().filter(|c| have(c.0)) {
-        let r = crate::headless::decode_file(&mut reg, &root.join(file), None, rate_of(file), false).expect(file);
-        let got: Vec<&String> = r.decodes.iter().filter(|d| d.protocol == proto).map(|d| &d.fields).collect();
-        if got.len() != n || got.iter().any(|f| *f != got[0]) {
-            missing.push(format!("{file}: {n} × {proto}, got {got:?}"));
-        }
-    }
-    for &(file, proto, data) in expected.iter().filter(|e| have(e.0)) {
-        let r = crate::headless::decode_file(&mut reg, &root.join(file), None, rate_of(file), false).expect(file);
-        if !r.decodes.iter().any(|d| d.protocol == proto && d.fields.starts_with(&format!("data={data}/"))) {
-            missing.push(format!("{file}: {proto} {data} (got {:?})", r.decodes.iter().map(|d| &d.protocol).collect::<Vec<_>>()));
-        }
-    }
-    for &(file, proto) in never.iter().filter(|e| have(e.0)) {
-        let r = crate::headless::decode_file(&mut reg, &root.join(file), None, rate_of(file), false).expect(file);
-        if r.decodes.iter().any(|d| d.protocol == proto) {
-            missing.push(format!("{file}: decoded as {proto}"));
-        }
-    }
-    // The burst at the carrier's offset, every pulse as rtl_433 measures it (`-A`): the Chrysler
-    // remotes' ~7 ms lead-in carrier, their preamble of short pulses 3.7 ms apart (which pass 2
-    // used to erase) and the PWM data, with at least rtl_433's pulse count less a few.
-    // (file, rate, offset kHz, high pulse lengths µs, minimum number of pulses)
-    let bursts: &[(&str, u32, f32, &[f32], usize)] = &[
-        ("chrysler_car_remote/01/lock_315.1M_920k.cu8", 920_000, -318.0, &[323.0, 650.0, 7377.0], 118),
-        ("chrysler_car_remote/02/panic_315.1M_920k.cu8", 920_000, -126.0, &[338.0, 653.0, 7097.0], 118),
-        ("chrysler_car_remote/03/panic_315.1M_920k.cu8", 920_000, -93.0, &[326.0, 640.0], 53),
-        ("chrysler_car_remote/04/panic_315.1M_920k.cu8", 920_000, -384.0, &[310.0, 621.0, 6950.0], 118),
-        ("chrysler_car_remote/05/panic_315.1M_920k.cu8", 920_000, -74.0, &[333.0, 657.0, 7263.0], 118),
-        ("Microchip/HCS361/01/lock_315.1M_250k.cu8", 250_000, -87.0, &[208.0, 412.0], 30),
-        ("Microchip/HCS361/04/panic_315.1M_250k.cu8", 250_000, -90.0, &[208.0, 412.0], 30),
-        ("Microchip/HCS361/04/unlock_315.1M_250k.cu8", 250_000, -98.0, &[208.0, 412.0], 30),
-    ];
-    for &(file, rate, off_khz, highs, min_pulses) in bursts.iter().filter(|b| have(b.0)) {
-        let bytes = std::fs::read(root.join(file)).expect(file);
-        let mut p = RxPipeline::new(rate, 0.0, 315_000_000);
-        let mut got = p.process(&bytes, IqFormat::Cu8);
-        got.extend(p.flush());
-        let best = got.iter().filter(|b| b.am.is_some()).max_by_key(|b| b.am.as_ref().map_or(0, Vec::len));
-        let ok = best.is_some_and(|b| {
-            let pulses: Vec<f32> = b.am.as_ref().unwrap().iter().filter(|l| l.level).map(|l| l.duration_us as f32).collect();
-            let clean = pulses.iter().filter(|&&d| highs.iter().any(|&h| (d - h).abs() < 0.12 * h)).count();
-            (b.offset_hz / 1e3 - off_khz).abs() < 15.0 && b.snr_db > 10.0 && pulses.len() >= min_pulses && clean as f32 >= 0.9 * pulses.len() as f32
-        });
-        if !ok {
-            missing.push(format!(
-                "{file}: no clean burst at {off_khz} kHz: {:?}",
-                got.iter().map(|b| (b.offset_hz, b.snr_db, b.am.as_ref().map(|p| p.len()))).collect::<Vec<_>>()
-            ));
-        }
-    }
-    // Elero (CC1101 GFSK, 13 µs bits): the FM pulses are whole multiples of 13 µs.
-    for file in ["elero/01/g003_869.4M_2048k.cu8", "elero/02/g010_869.4M_2048k.cu8", "elero/03/g011_869.4M_2048k.cu8"].into_iter().filter(|f| have(f)) {
-        let bytes = std::fs::read(root.join(file)).expect(file);
-        let mut p = RxPipeline::new(2_048_000, 0.0, 869_400_000);
-        let mut got = p.process(&bytes, IqFormat::Cu8);
-        got.extend(p.flush());
-        let fm: Vec<u32> = got.iter().filter_map(|b| b.fm.as_ref()).flatten().map(|l| l.duration_us).filter(|&d| d < 200).collect();
-        let clean = fm.iter().filter(|&&d| (d as f32 / 13.0 - (d as f32 / 13.0).round()).abs() < 0.25).count();
-        if fm.len() < 150 || (clean as f32) < 0.95 * fm.len() as f32 {
-            missing.push(format!("{file}: {} FM pulses, {clean} on the 13 µs grid", fm.len()));
-        }
-    }
-    assert!(missing.is_empty(), "{}", missing.join("\n"));
-}
-
 /// CPU time of the calling thread (s), from `/proc/thread-self/schedstat` (Linux); throughput on a
 /// busy machine is measured against this rather than the wall clock.
 fn thread_cpu_s() -> Option<f64> {
@@ -1689,7 +1539,7 @@ fn sweep_debug_imports() {
     let rel = std::env::var("KAT_FILE").unwrap_or_else(|_| "kia-hyundai/kiav1_5cl_5op.sub".to_string());
     let snr: f64 = std::env::var("KAT_SNR").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
     crate::protocols::keys::load_keystore_from_embedded();
-    let path = Path::new("IMPORTS").join(&rel);
+    let path = Path::new("../IMPORTS").join(&rel);
     let text = std::fs::read_to_string(&path).unwrap();
     let preset_fsk = text.lines().any(|l| l.starts_with("Preset:") && (l.contains("FSK") || l.contains("Custom")));
     let (freq, raw) = import_sub_raw(&path).unwrap();
@@ -1776,9 +1626,9 @@ fn tx_as_received(
     carrier_error_hz: f64,
     snr_db: f64,
     rng: &mut Rng,
-) -> (Vec<u8>, crate::radio::preset::TxModulation) {
-    use crate::radio::preset::choose_tx_preset;
-    use crate::radio::tx::{generate_tx_iq, TX_LO_OFFSET_HZ, TX_SAMPLE_RATE};
+) -> (Vec<u8>, crate::preset::TxModulation) {
+    use crate::preset::choose_tx_preset;
+    use crate::tx::{generate_tx_iq, TX_LO_OFFSET_HZ, TX_SAMPLE_RATE};
     let info = crate::protocols::info::lookup(c.proto).expect("protocol metadata");
     let (_, modulation) = choose_tx_preset(None, None, Some(info.presets));
     let fs = f64::from(TX_SAMPLE_RATE);
@@ -1829,7 +1679,7 @@ fn tx_loopback_decodes_through_the_rx_pipeline() {
             // The receiver measures the deviation the transmitter used. Its estimate runs low on
             // very short symbols (Honda Static's 63 µs elements: −12 %), so allow 20 %: enough to
             // catch a wrong preset (FM476's ±47.6 kHz vs Honda1's ±15.9 kHz).
-            if let crate::radio::preset::TxModulation::Fsk { deviation_hz } = m {
+            if let crate::preset::TxModulation::Fsk { deviation_hz } = m {
                 let measured: Vec<f32> = bursts.iter().filter_map(|b| b.deviation_hz).collect();
                 assert!(
                     measured.iter().any(|&d| (f64::from(d) - deviation_hz).abs() < 0.2 * deviation_hz),
@@ -2111,8 +1961,8 @@ fn hop_run(
         out.push((ci + sg * gi).round().clamp(-127.0, 127.0) as i8 as u8);
         out.push((cq + sg * gq).round().clamp(-127.0, 127.0) as i8 as u8);
     };
-    let mut take = |events: &std::sync::mpsc::Receiver<crate::app::RadioEvent>, at: usize, decodes: &mut Vec<usize>| {
-        while let Ok(crate::app::RadioEvent::SignalCaptured(cap)) = events.try_recv() {
+    let mut take = |events: &std::sync::mpsc::Receiver<crate::RadioEvent>, at: usize, decodes: &mut Vec<usize>| {
+        while let Ok(crate::RadioEvent::SignalCaptured(cap)) = events.try_recv() {
             let pairs: Vec<LevelDuration> = cap.raw_pairs.iter().map(|p| LevelDuration::new(p.level, p.duration_us)).collect();
             if decodes_as(&pairs, c) {
                 decodes.push(at);

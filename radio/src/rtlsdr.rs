@@ -13,14 +13,13 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
-use crate::app::RadioEvent;
+use crate::RadioEvent;
 
-use super::demodulator::LevelDuration;
 use super::devices::FoundRadio;
 use super::dsp::IqFormat;
 use super::hopper::HopPlan;
 use super::recorder::{RecordingStatus, RecordingSummary};
-use super::rx::{lo_for, LiveRx, LiveShared};
+use super::rx::{lo_for, LiveRx, LiveShared, Tap};
 
 use rtl_sdr_rs::error::RtlsdrError;
 use rtl_sdr_rs::{DeviceId, RtlSdr, TunerGain};
@@ -221,12 +220,6 @@ impl RtlSdrController {
         self.live.home.store(frequency, Ordering::SeqCst);
         self.live.target.store(frequency, Ordering::SeqCst);
         tracing::info!("Set RTL-SDR frequency to {} Hz", frequency);
-        Ok(())
-    }
-
-    /// No-op: RTL-SDR cannot transmit.
-    pub fn transmit(&mut self, _signal: &[LevelDuration], _frequency: u32) -> Result<()> {
-        tracing::warn!("Transmit not available – RTL-SDR is receive-only");
         Ok(())
     }
 
@@ -545,6 +538,11 @@ impl RtlSdrController {
 
     pub fn recording_status(&self) -> Option<RecordingStatus> {
         self.live.recording_status()
+    }
+
+    /// Have every buffer of samples shown to `tap` ([`LiveShared::set_tap`]).
+    pub fn set_tap(&mut self, tap: Option<Tap>) {
+        self.live.set_tap(tap);
     }
 
     /// A recording that ended because RX stopped (reported once).

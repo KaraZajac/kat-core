@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::app::RadioEvent;
+use crate::RadioEvent;
 
 pub use kat_core::radio::iq_file::*;
 

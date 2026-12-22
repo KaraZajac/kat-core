@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
-use crate::capture::RfModulation;
+use crate::capture::{Capture, RfModulation, StoredLevelDuration};
 use crate::export::flipper::{parse_sub_content, SubContent};
 use crate::lines::{self, Line};
 use crate::protocols::{self, DecodedSignal, ProtocolRegistry, ProtocolTiming};
@@ -139,9 +139,25 @@ pub struct Burst {
     /// The frame a decoder read in it, or the one it repeats (some decoders report a frame only once
     /// its repeat confirms it). None: nothing read it.
     pub frame: Option<usize>,
-    /// Level over the noise in dB, and the FSK deviation in Hz (IQ only).
+    /// Level over the noise in dB, where the carrier was and the FSK deviation in Hz (IQ only).
     pub snr_db: Option<f32>,
+    pub carrier_hz: Option<u32>,
     pub deviation_hz: Option<f32>,
+    /// The path of the receiver its pulses were taken from (IQ only).
+    pub path: Option<RfModulation>,
+}
+
+/// One burst as a receiver heard it: its pulses on the AM and the FM path, and what was measured.
+struct Heard<'a> {
+    start_us: u64,
+    duration_us: u64,
+    /// What the receiver was tuned to.
+    frequency: u32,
+    am: Option<&'a [LevelDuration]>,
+    fm: Option<&'a [LevelDuration]>,
+    snr_db: Option<f32>,
+    offset_hz: Option<f32>,
+    deviation_hz: Option<f32>,
 }
 
 /// The remotes of a recording: protocol, number, and which presses are theirs.
@@ -272,20 +288,20 @@ fn open_iq(path: &Path, name: String, set: Option<IqSettings>) -> Result<Recordi
         spec.format.convert(&buf[..n], &mut iq);
         level.add(&iq);
         for burst in pipeline.process(&buf[..n], spec.format) {
-            r.add_burst(&mut reg, &burst, rate);
+            r.add_burst(&mut reg, &Heard::from_rx(&burst, rate));
         }
         if n < buf.len() {
             break;
         }
     }
     for burst in pipeline.flush() {
-        r.add_burst(&mut reg, &burst, rate);
+        r.add_burst(&mut reg, &Heard::from_rx(&burst, rate));
     }
     r.silence_until((samples as f64 / rate * 1e6) as u64);
     // The receiver leaves out what is not like a remote, or stands in the shadow of a stronger signal.
     for (start_us, end_us) in level.loud(rate) {
         if !r.bursts.iter().any(|b| b.start_us < end_us && b.end_us > start_us) {
-            r.bursts.push(Burst { start_us, end_us, frame: None, snr_db: None, deviation_hz: None });
+            r.bursts.push(Burst { start_us, end_us, frame: None, snr_db: None, carrier_hz: None, deviation_hz: None, path: None });
         }
     }
     r.bursts.sort_by_key(|b| b.start_us);
@@ -345,6 +361,100 @@ pub fn unreadable(e: std::io::Error) -> String {
         std::io::ErrorKind::PermissionDenied => "It could not be read: you do not have permission".to_string(),
         std::io::ErrorKind::IsADirectory => "It is a folder".to_string(),
         _ => format!("It could not be read: {e}"),
+    }
+}
+
+impl<'a> Heard<'a> {
+    fn from_rx(b: &'a RxBurst, rate: f64) -> Self {
+        Self {
+            start_us: (b.start_sample as f64 / rate * 1e6) as u64,
+            duration_us: b.duration_us,
+            frequency: b.frequency,
+            am: b.am.as_deref(),
+            fm: b.fm.as_deref(),
+            snr_db: Some(b.snr_db),
+            offset_hz: Some(b.offset_hz),
+            deviation_hz: b.deviation_hz,
+        }
+    }
+}
+
+/// A recording that grows while a radio listens: the captures a receiver sends ([`Capture::on_air`] says
+/// when each was sent), put on one time line as the bursts of an IQ file are.
+pub struct LiveRecording {
+    rec: Recording,
+    registry: ProtocolRegistry,
+    /// The AM capture of a burst that also has an FM one, which comes next.
+    waiting: Option<Capture>,
+}
+
+impl LiveRecording {
+    pub fn new(name: &str, frequency: u32) -> Self {
+        load_keys();
+        let rec = Recording::empty(Path::new(""), name.to_string(), Kind::Pulses, frequency);
+        Self { rec, registry: ProtocolRegistry::new(), waiting: None }
+    }
+
+    pub fn recording(&self) -> &Recording {
+        &self.rec
+    }
+
+    /// The recording as it stands when the time line has reached `us`.
+    pub fn until(&self, us: u64) -> Recording {
+        let mut r = self.rec.clone();
+        r.silence_until(us);
+        r
+    }
+
+    /// A capture arrived; its receive session starts at `base_us` on the time line. `only`: read this path
+    /// alone (None: both). The burst it completes, by its place in [`Recording::bursts`]: none while the
+    /// other path of the same burst is still to come.
+    pub fn hear(&mut self, capture: Capture, base_us: u64, only: Option<RfModulation>) -> Option<usize> {
+        let same = |a: &Capture, b: &Capture| matches!((a.on_air, b.on_air), (Some(x), Some(y)) if (x.session, x.start_us) == (y.session, y.start_us));
+        let am = match self.waiting.take() {
+            Some(am) if same(&am, &capture) => Some(am),
+            Some(alone) => {
+                self.add(Some(&alone), None, base_us, only);
+                None
+            }
+            None => None,
+        };
+        if am.is_none() && capture.received_rf == Some(RfModulation::AM) && capture.measured.is_some_and(|m| m.both_paths) {
+            self.waiting = Some(capture);
+            return None;
+        }
+        match (am, capture.received_rf) {
+            (Some(am), _) => self.add(Some(&am), Some(&capture), base_us, only),
+            (None, Some(RfModulation::FM)) => self.add(None, Some(&capture), base_us, only),
+            (None, _) => self.add(Some(&capture), None, base_us, only),
+        }
+        Some(self.rec.bursts.len() - 1)
+    }
+
+    fn add(&mut self, am: Option<&Capture>, fm: Option<&Capture>, base_us: u64, only: Option<RfModulation>) {
+        let Some(either) = fm.or(am) else { return };
+        let pulses = |c: Option<&Capture>, path: RfModulation| {
+            c.filter(|_| only.is_none_or(|o| o == path))
+                .map(|c| c.raw_pairs.iter().map(|p| LevelDuration::new(p.level, p.duration_us)).collect::<Vec<_>>())
+        };
+        let (am, fm) = (pulses(am, RfModulation::AM), pulses(fm, RfModulation::FM));
+        let on_air = either.on_air.map_or((0, 0), |o| (o.start_us, o.end_us));
+        let measured = either.measured;
+        let heard = Heard {
+            // Without a clock, right after what came before.
+            start_us: if either.on_air.is_some() { base_us + on_air.0 } else { self.rec.length_us() },
+            duration_us: measured.map_or(on_air.1 - on_air.0, |m| m.burst_us),
+            frequency: either.frequency,
+            am: am.as_deref(),
+            fm: fm.as_deref(),
+            snr_db: measured.map(|m| m.snr_db),
+            offset_hz: measured.map(|m| m.offset_hz),
+            deviation_hz: measured.and_then(|m| m.deviation_hz),
+        };
+        self.rec.frequency = either.frequency;
+        for i in self.rec.add_burst(&mut self.registry, &heard) {
+            self.rec.group(i);
+        }
     }
 }
 
@@ -416,6 +526,31 @@ impl Recording {
         out
     }
 
+    /// Write the pulses as a Flipper RAW file. One file has one preset: of the remotes of both kinds, on-off
+    /// keyed and 2-FSK, it is the one for the kind most frames were.
+    pub fn save_sub(&self, path: &Path) -> Result<(), String> {
+        let read = || self.bursts.iter().filter(|b| b.frame.is_some());
+        let of: Vec<&Burst> = if read().next().is_some() { read().collect() } else { self.bursts.iter().collect() };
+        let fm = of.iter().filter(|b| b.path == Some(RfModulation::FM)).count() * 2 > of.len();
+        // On the carrier it was sent on, to the kHz, as [`Capture::heard_frequency`] has it.
+        let mut carriers: Vec<u32> = of.iter().filter_map(|b| b.carrier_hz).collect();
+        carriers.sort_unstable();
+        let frequency = carriers.get(carriers.len() / 2).map_or(self.frequency, |hz| (hz + 500) / 1_000 * 1_000);
+        // A longer silence is written in pieces: one value of the file is read as a second at most.
+        let most = crate::export::flipper::RAW_DURATION_MAX as u32;
+        let mut pairs = Vec::with_capacity(self.pulses.len());
+        for p in &self.pulses {
+            let mut left = p.duration_us;
+            while left > 0 {
+                let piece = left.min(most);
+                pairs.push(StoredLevelDuration { level: p.level, duration_us: piece });
+                left -= piece;
+            }
+        }
+        let capture = Capture::from_pairs_with_rf(0, frequency, pairs, Some(if fm { RfModulation::FM } else { RfModulation::AM }));
+        crate::export::flipper::export_flipper_sub(&capture, path).map_err(|e| format!("It could not be written: {e:#}"))
+    }
+
     /// Where the bits of frame `i` are ([`lines::read`]).
     pub fn line(&self, i: usize) -> Option<Line> {
         let f = self.frames.get(i)?;
@@ -462,7 +597,8 @@ impl Recording {
         self.push(LevelDuration::new(false, u32::try_from(left).unwrap_or(u32::MAX)));
     }
 
-    fn add_frame(&mut self, protocol: String, signal: DecodedSignal, at: Range<usize>) {
+    /// Add a frame read in the pulses `at`; its place in [`Recording::frames`].
+    fn add_frame(&mut self, protocol: String, signal: DecodedSignal, at: Range<usize>) -> usize {
         let end = at.end.min(self.pulses.len());
         let mut at = at.start.min(end)..end;
         let mut end_us = self.starts[end];
@@ -487,30 +623,37 @@ impl Recording {
         // In the order they were sent.
         let place = self.frames.partition_point(|f| f.end_us <= end_us);
         self.frames.insert(place, frame);
+        // The ones after it have moved up.
+        let moved = self.bursts.iter_mut().filter_map(|b| b.frame.as_mut()).chain(self.presses.iter_mut().flat_map(|p| &mut p.frames));
+        for n in moved.filter(|n| **n >= place) {
+            *n += 1;
+        }
+        place
     }
 
-    /// Put a received burst on the time line, and the frames read in it.
-    fn add_burst(&mut self, reg: &mut ProtocolRegistry, b: &RxBurst, rate: f64) {
-        let start = (b.start_sample as f64 / rate * 1e6) as u64;
-        let mut best: Option<(RfModulation, &Vec<LevelDuration>, Vec<protocols::LocatedDecode>)> = None;
+    /// Put a received burst on the time line, and the frames read in it (their places are returned).
+    fn add_burst(&mut self, reg: &mut ProtocolRegistry, b: &Heard) -> Vec<usize> {
+        let start = b.start_us;
+        let mut best: Option<(RfModulation, &[LevelDuration], Vec<protocols::LocatedDecode>)> = None;
         // FM first: a 2-FSK burst's AM path is its receiver's ripple.
-        for (path, pulses) in [(RfModulation::FM, &b.fm), (RfModulation::AM, &b.am)] {
+        for (path, pulses) in [(RfModulation::FM, b.fm), (RfModulation::AM, b.am)] {
             let Some(pulses) = pulses else { continue };
             let found = reg.process_signal_stream_path_located(pulses, b.frequency, Some(path));
             if best.as_ref().is_none_or(|(_, _, f)| f.is_empty() && !found.is_empty()) {
                 best = Some((path, pulses, found));
             }
         }
-        // Frames come in the order they were sent, so the first of this burst's gets the next place.
-        let frame = best.as_ref().filter(|(_, _, f)| !f.is_empty()).map(|_| self.frames.len());
         self.bursts.push(Burst {
             start_us: start,
             end_us: start + b.duration_us,
-            frame,
-            snr_db: Some(b.snr_db),
+            frame: None,
+            snr_db: b.snr_db,
+            carrier_hz: b.offset_hz.map(|o| (f64::from(b.frequency) + f64::from(o)).round() as u32),
             deviation_hz: b.deviation_hz,
+            path: best.as_ref().map(|b| b.0),
         });
-        let Some((path, pulses, found)) = best else { return };
+        let burst = self.bursts.len() - 1;
+        let Some((path, pulses, found)) = best else { return Vec::new() };
         self.modulation.get_or_insert(path);
         self.silence_until(start);
         // The silence around the burst comes with it; its place on the time line is known already.
@@ -526,9 +669,30 @@ impl Recording {
             place.push(if self.pulses.len() > before { before } else { before.saturating_sub(1) });
         }
         place.push(self.pulses.len());
+        let mut added: Vec<usize> = Vec::new();
         for (protocol, signal, at) in found {
             let (a, z) = (place[at.start.min(place.len() - 1)], place[at.end.min(place.len() - 1)]);
-            self.add_frame(protocol, signal, a..z.max(a + 1));
+            let n = self.add_frame(protocol, signal, a..z.max(a + 1));
+            for earlier in added.iter_mut().filter(|e| **e >= n) {
+                *earlier += 1;
+            }
+            added.push(n);
+        }
+        self.bursts[burst].frame = added.iter().min().copied();
+        added
+    }
+
+    /// Count frame `i` to the press it belongs to, or to a new one.
+    fn group(&mut self, i: usize) {
+        let f = &self.frames[i];
+        // Another remote, or a copy read wrong, can stand between two copies.
+        let mut recent = self.presses.iter_mut().rev().take(8);
+        match recent.find(|p| p.frames.last().is_some_and(|&n| self.frames[n].same_press(f))) {
+            Some(p) => {
+                p.frames.push(i);
+                p.end_us = f.end_us;
+            }
+            None => self.presses.push(Press { frames: vec![i], start_us: f.start_us, end_us: f.end_us }),
         }
     }
 
@@ -537,7 +701,7 @@ impl Recording {
     fn find_bursts(&self) -> Vec<Burst> {
         let clocks: BTreeSet<u32> =
             self.frames.iter().filter_map(|f| registry().get(&f.protocol)).map(|d| d.timing().te_short).collect();
-        let burst = |start_us, end_us, frame| Burst { start_us, end_us, frame, snr_db: None, deviation_hz: None };
+        let burst = |start_us, end_us, frame| Burst { start_us, end_us, frame, snr_db: None, carrier_hz: None, deviation_hz: None, path: None };
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.pulses.len() {
@@ -578,16 +742,8 @@ impl Recording {
 
     /// Group the frames into presses.
     fn finish(mut self) -> Self {
-        for (i, f) in self.frames.iter().enumerate() {
-            // Another remote, or a copy read wrong, can stand between two copies.
-            let mut recent = self.presses.iter_mut().rev().take(8);
-            match recent.find(|p| p.frames.last().is_some_and(|&n| self.frames[n].same_press(f))) {
-                Some(p) => {
-                    p.frames.push(i);
-                    p.end_us = f.end_us;
-                }
-                None => self.presses.push(Press { frames: vec![i], start_us: f.start_us, end_us: f.end_us }),
-            }
+        for i in 0..self.frames.len() {
+            self.group(i);
         }
         // A copy no decoder reported belongs to the press it repeats.
         for b in &self.bursts {
@@ -856,5 +1012,53 @@ mod tests {
         assert_eq!(info(open_as(&path, Some(set)).unwrap()), (315_000_000, 250_000, true, true, 2_000_000));
         assert!(open_as(&path, Some(IqSettings { sample_rate: 1_000, ..set })).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Captures as a receiver sends them: the AM one of a burst waits for the FM one, a new receive
+    /// session starts where it is put, and a stray remote between two copies leaves one press.
+    #[test]
+    fn a_recording_that_grows() {
+        use crate::capture::{OnAir, RfMeasurement};
+        let Some(r) = library("ford/2016_ford_escape_rs2_l2_u2_t2_p2.sub") else { return };
+        // The pulses of the first frame of press `i`, as one burst.
+        let burst = |i: usize| {
+            let f = r.press_frame(i).unwrap();
+            let pairs = r.pulses[f.pulses.clone()].iter().map(|p| StoredLevelDuration { level: p.level, duration_us: p.duration_us });
+            pairs.collect::<Vec<_>>()
+        };
+        let capture = |i: usize, path: RfModulation, start_us: u64, session: u64, both: bool| {
+            let pairs = burst(i);
+            let long: u64 = pairs.iter().map(|p| u64::from(p.duration_us)).sum();
+            let mut c = Capture::from_pairs_with_rf(0, 315_000_000, pairs, Some(path));
+            c.on_air = Some(OnAir { session, start_us, end_us: start_us + long });
+            c.measured = Some(RfMeasurement { offset_hz: -20_000.0, snr_db: 30.0, deviation_hz: None, burst_us: long, both_paths: both });
+            c
+        };
+        let mut live = LiveRecording::new("Live", 315_000_000);
+        assert_eq!(live.hear(capture(0, RfModulation::AM, 100_000, 1, true), 0, None), None, "the FM one is still to come");
+        assert_eq!(live.hear(capture(0, RfModulation::FM, 100_000, 1, true), 0, None), Some(0));
+        assert_eq!(live.hear(capture(0, RfModulation::AM, 300_000, 1, false), 0, None), Some(1));
+        assert_eq!(live.hear(capture(2, RfModulation::AM, 2_000_000, 1, false), 0, None), Some(2));
+        // The radio was stopped and started again: its clock is at 0, the time line goes on from 5 s.
+        assert_eq!(live.hear(capture(3, RfModulation::AM, 50_000, 2, false), 5_000_000, None), Some(3));
+        // Heard, but not on the path asked for.
+        assert_eq!(live.hear(capture(4, RfModulation::AM, 900_000, 2, false), 5_000_000, Some(RfModulation::FM)), Some(4));
+        let got = live.until(9_000_000);
+        assert!(live.recording().length_us() < 7_000_000);
+        assert_eq!(got.length_us(), 9_000_000);
+        let presses: Vec<(String, u64)> = (0..got.presses.len()).map(|i| (got.press_frame(i).unwrap().counter().unwrap(), got.presses[i].start_us / 100_000)).collect();
+        assert_eq!(presses, [("B07D".to_string(), 1), ("B07F".to_string(), 20), ("B080".to_string(), 50)]);
+        assert_eq!(got.presses[0].frames, [0, 1]);
+        assert_eq!(got.bursts.iter().map(|b| b.frame).collect::<Vec<_>>(), [Some(0), Some(1), Some(2), Some(3), None]);
+        assert!(got.bursts.iter().all(|b| b.carrier_hz == Some(314_980_000)));
+        assert!((0..got.frames.len()).all(|i| got.line(i).is_some_and(|l| l.matched)));
+        // Written and opened again: the same presses, at the same places.
+        let path = std::env::temp_dir().join(format!("kat-core-live-{}.sub", std::process::id()));
+        got.save_sub(&path).unwrap();
+        let again = open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((again.frequency, again.length_us()), (314_980_000, 9_000_000), "on the carrier that was heard");
+        let starts = |r: &Recording| r.presses.iter().map(|p| p.start_us / 1_000).collect::<Vec<_>>();
+        assert_eq!(starts(&again)[..2], starts(&got)[..2]);
     }
 }

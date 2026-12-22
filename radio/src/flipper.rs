@@ -45,17 +45,21 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::app::RadioEvent;
+use crate::RadioEvent;
 use crate::capture::RfModulation;
 
+#[cfg(feature = "transmit")]
 use super::demodulator::LevelDuration;
 use super::devices::FoundRadio;
 use super::dsp::IqFormat;
 // The console session, the stream and the transmission file: shared with KAT Mobile.
-use super::flipper_console::{tx_sub_text, BurstSink, Console, FlipperProbe, RadioChoice, Receiving, RxStream, READ_TIMEOUT};
+#[cfg(feature = "transmit")]
+use super::flipper_console::tx_sub_text;
+use super::flipper_console::{BurstSink, Console, FlipperProbe, RadioChoice, Receiving, RxStream, READ_TIMEOUT};
 use super::hopper::HopPlan;
 use super::preset;
 use super::recorder::{RecordingStatus, RecordingSummary};
+#[cfg(feature = "transmit")]
 use super::tx::TxSettings;
 
 // ---- the port ------------------------------------------------------------------------------------
@@ -179,6 +183,7 @@ const IDLE_CHECK: Duration = Duration::from_millis(500);
 enum Request {
     Receive { frequency: u32, done: Sender<Result<()>> },
     Stop { done: Sender<()> },
+    #[cfg(feature = "transmit")]
     Transmit { file: String, air_us: u64, done: Sender<Result<()>> },
     /// What the firmware and the radios offer ([Console::probe], the external check included).
     Probe { done: Sender<Result<FlipperProbe>> },
@@ -322,6 +327,7 @@ fn run_worker(mut console: Console, requests: Receiver<Request>, mut setup: Work
                     break;
                 }
             }
+            #[cfg(feature = "transmit")]
             Request::Transmit { file, air_us, done } => {
                 let resume = rx.take().map(|r| {
                     let f = r.frequency;
@@ -719,9 +725,9 @@ impl FlipperController {
         self.is_connected()
     }
 
-    /// A Flipper transmits (connecting to it may still fail).
+    /// A Flipper transmits (connecting to it may still fail), if this program can (feature `transmit`).
     pub fn supports_tx(&self) -> bool {
-        self.port.is_some() || self.is_connected()
+        cfg!(feature = "transmit") && (self.port.is_some() || self.is_connected())
     }
 
     pub fn start_receiving(&mut self, frequency: u32) -> Result<()> {
@@ -757,6 +763,7 @@ impl FlipperController {
     }
 
     /// Transmit `signal` on the Flipper (see the module docs); its refusal as the error.
+    #[cfg(feature = "transmit")]
     pub fn transmit(&mut self, signal: &[LevelDuration], frequency: u32, settings: &TxSettings) -> Result<()> {
         let air_us = super::tx::check_tx_air_time(signal)?;
         self.connect()?;
@@ -854,7 +861,7 @@ impl FlipperController {
         self.frequency
     }
 
-    /// Hopping is refused by the app before it gets here ([crate::app::RadioDevice::supports_hopping]).
+    /// Hopping is refused by the app before it gets here ([crate::RadioDevice::supports_hopping]).
     pub fn set_hopping(&mut self, _plan: Option<HopPlan>) {}
 
     pub fn hop_state(&self) -> Option<(HopPlan, usize)> {
@@ -907,13 +914,14 @@ fn known_preset_rf(name: &str) -> Option<RfModulation> {
         .map(|p| if p.starts_with("AM") { RfModulation::AM } else { RfModulation::FM })
 }
 
-#[cfg(test)]
+// Most of them send too.
+#[cfg(all(test, feature = "transmit"))]
 mod tests {
     use super::*;
     use crate::capture::Capture;
     use crate::protocols::{FlipperKey, ProtocolRegistry};
-    use crate::radio::flipper_console::*;
-    use crate::radio::preset::TxModulation;
+    use crate::flipper_console::*;
+    use crate::preset::TxModulation;
     // For the simulated console on a pseudo-terminal (Unix only).
     #[cfg(unix)]
     use std::io::{Read, Write};
@@ -1057,7 +1065,7 @@ mod tests {
     fn imports_through_the_stream() {
         use std::collections::BTreeSet;
         let mut files = Vec::new();
-        let mut dirs = vec![std::path::PathBuf::from("IMPORTS")];
+        let mut dirs = vec![std::path::PathBuf::from("../IMPORTS")];
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(d).unwrap().flatten() {
                 let p = e.path();

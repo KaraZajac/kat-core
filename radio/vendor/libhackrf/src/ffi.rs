@@ -55,11 +55,13 @@ extern "C" {
     ) -> c_int;
     pub fn hackrf_stop_rx(device: *mut HackrfDevice) -> c_int;
 
+    #[cfg(feature = "transmit")]
     pub fn hackrf_start_tx(
         device: *mut HackrfDevice,
         callback: extern "C" fn(*mut HackrfTransfer) -> c_int,
         tx_ctx: *mut c_void,
     ) -> c_int;
+    #[cfg(feature = "transmit")]
     pub fn hackrf_stop_tx(device: *mut HackrfDevice) -> c_int;
 
     pub fn hackrf_is_streaming(device: *mut HackrfDevice) -> c_int;
@@ -99,6 +101,7 @@ extern "C" {
 
     pub fn hackrf_set_lna_gain(device: *mut HackrfDevice, value: c_uint) -> c_int;
     pub fn hackrf_set_vga_gain(device: *mut HackrfDevice, value: c_uint) -> c_int;
+    #[cfg(feature = "transmit")]
     pub fn hackrf_set_txvga_gain(device: *mut HackrfDevice, value: c_uint) -> c_int;
 
     pub fn hackrf_set_antenna_enable(device: *mut HackrfDevice, value: c_uchar) -> c_int;
