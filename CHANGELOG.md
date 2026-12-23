@@ -3,6 +3,12 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.4.1] - 2026-12-23
+
+### Fixed
+
+- `protocols::catalogue`: GateTX's page in KAT's documentation. (KAT's `scripts/site_data.py` compares all of them now.)
+
 ## [1.4.0] - 2026-12-23
 
 ### Added

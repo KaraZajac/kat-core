@@ -74,7 +74,7 @@ pub fn is_from_rtl_433(decoder: &str) -> bool {
 }
 
 /// Names whose page is not called like them.
-const PAGES: [(&str, &str); 27] = [
+const PAGES: [(&str, &str); 28] = [
     ("Suzuki V0", "kia_v0"),
     ("Honda V0", "kia_v0"),
     ("MARELLI", "fiat_marelli"),
@@ -86,6 +86,7 @@ const PAGES: [(&str, &str); 27] = [
     ("iDo 117/111", "ido"),
     ("Cham_Code", "chamberlain_code"),
     ("Cham_Tristate", "chamberlain_code"),
+    ("GateTX", "gate_tx"),
     ("LinearDelta3", "linear_delta3"),
     ("Honeywell Sec", "honeywell"),
     ("Honeywell", "honeywell_wdb"),
@@ -143,6 +144,7 @@ mod tests {
         assert!(mazda.buttons.contains(&(0x04, "Lock")));
         assert!(!find("CAME").check && !find("CAME").is_car() && !find("Subaru V2").sends);
         assert_eq!(find("Security+ 2.0").url(), "https://kat.karazajac.io/secplus_v2.html");
+        assert_eq!((find("GateTX").page.as_str(), find("Mazda V2").page.as_str()), ("gate_tx", "mazda_v2"));
         assert!(PAGES.iter().all(|(n, _)| info::ALL.iter().any(|i| i.name == *n)));
     }
 }
