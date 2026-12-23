@@ -554,13 +554,20 @@ fn as_init(poly: u32, w: usize, n: usize, c: u32) -> u32 {
 }
 
 /// How unusual a starting value and a final XOR are.
-fn odd_constants(init: u32, xor_out: u32, w: usize) -> u32 {
+fn odd_constants(poly: u32, init: u32, xor_out: u32, w: usize) -> u32 {
     let all = mask(w);
+    // The checksum is over a few bits more than the frame was read with, the end of a sync word say, and a usual value
+    // stands before those.
+    let fronted = || {
+        let step = |r: u32, bit: u32| r << 1 & all ^ if r >> (w - 1) ^ bit == 1 { poly } else { 0 };
+        (1..=4).any(|n| (0..1u32 << n).any(|v| [0, all].iter().any(|start| (0..n).rev().fold(*start, |r, i| step(r, v >> i & 1)) == init)))
+    };
     match (init, xor_out) {
         (0, 0) => 0,
         (i, 0) if i == all => 1,
         (0, x) if x == all => 1,
         (i, x) if i == all && x == all => 1,
+        (_, x) if w >= 16 && (x == 0 || x == all) && fronted() => 3,
         _ => 6,
     }
 }
@@ -609,7 +616,7 @@ pub fn find(frames: &[Vec<bool>]) -> Vec<Found> {
         let c = &f.check;
         let place = if c.to == c.at { 0 } else if c.from == c.at + c.bits { 1 } else { 2 };
         let constants = match c.kind {
-            Kind::Crc { init, xor_out, .. } => odd_constants(init, xor_out, c.bits),
+            Kind::Crc { poly, init, xor_out } => odd_constants(poly, init, xor_out, c.bits),
             Kind::Sum { add, minus, .. } => if add == 0 { u32::from(minus) } else { 4 },
         };
         let still = (c.at..c.at + c.bits).filter(|&i| search.columns[i] == 0).count() as f64;
@@ -805,7 +812,7 @@ fn settle(s: &Search, frames: &[Vec<bool>], check: Check, evidence: f64) -> Opti
                 _ if n.is_multiple_of(8) => 1,
                 _ => 3,
             };
-            let cost = odd_constants(init, xor_out, w) + begins;
+            let cost = odd_constants(poly, init, xor_out, w) + begins;
             if best.as_ref().is_none_or(|b| cost < b.0) {
                 best = Some((cost, Check { kind: Kind::Crc { poly, init, xor_out }, ..moved }));
             }
@@ -820,7 +827,7 @@ fn settle(s: &Search, frames: &[Vec<bool>], check: Check, evidence: f64) -> Opti
     // another with some bits turned over, or one bit made of its neighbours.
     let own = (from_most..check.to).filter(|i| check.is_over(*i)).count();
     let plain = match check.kind {
-        Kind::Crc { init, xor_out, .. } => odd_constants(init, xor_out, w) < 2,
+        Kind::Crc { poly, init, xor_out } => odd_constants(poly, init, xor_out, w) < 2,
         Kind::Sum { .. } => true,
     };
     // XORed words with a constant of their own: rather two things that hold the same than a checksum, above all in front.
@@ -1102,6 +1109,21 @@ mod tests {
                 assert!(found[0].is_sure() && (found[0].check.at, found[0].check.bits, found[0].check.kind) == (64, 8, kind), "{found:?}");
             }
         }
+    }
+
+    /// Ten presses of a Mazda V1 remote (mazda/mazda_key3_10x_trunk.sub), with the last bit of the sync before them: 1, 0 and
+    /// 46 bits, a CRC-16 and a stop bit. By chance the first bit of the CRC is the same in all ten, so that it could as
+    /// well end with the stop bit; the starting value says where it is.
+    #[test]
+    fn a_stop_bit_behind_a_checksum_does_not_move_it() {
+        let made: Vec<Vec<bool>> = [
+            0x130A_6F39_1991_D6D1, 0x130B_4F28_8AB3_7605, 0x130A_6EBD_1995_077B, 0x130B_0EA8_8EF7_91F3, 0x130A_6F39_1999_57D9,
+            0x130B_CF20_823B_9BB5, 0x130A_6EBD_199D_8673, 0x130B_8EA0_867F_7C43, 0x130A_7729_39A1_3B63, 0x130A_5729_1983_0EEB,
+        ].into_iter().map(|v: u64| bits(u128::from(v), 64)).collect();
+        assert!([48, 64].iter().all(|n| made.iter().all(|f| f[n - 1])));
+        let found = find(&made);
+        assert!(found[0].is_sure() && (found[0].check.at, found[0].check.bits, found[0].check.to) == (47, 16, 47), "{found:?}");
+        assert!(matches!(found[0].check.kind, Kind::Crc { poly: 0x1021, init: 0x1021, xor_out: 0 }), "{found:?}");
     }
 
     #[test]

@@ -24,9 +24,15 @@
 //! scanned (`process_frame`). A window is accepted at polarity 0 or 1 (polarity 1 inverts every bit)
 //! when: the 8 sync bits equal 0xEC; `btn & 0x7F` is 0x06, 0x0A, 0x0E or 0x26; frame bit 70 is 1; and
 //! either the "v1 marker" (bits 18..21 = 1,0,0,0 and bit 37 = 0) or the "v3 marker" (bits 18..21 are
-//! anything but 1,0,0,0) holds. No CRC. After an accepted frame, windows starting less than
+//! anything but 1,0,0,0) holds. After an accepted frame, windows starting less than
 //! 142 (2 x 71) bits later are skipped. An accepted polarity-1 window is inverted in place in the
 //! buffer, as the C does.
+//!
+//! **Checksum** (KAT's finding; the C has none): frame bits 54..69 are the CRC-16 Mazda V2 describes
+//! ([super::mazda_v2::crc_holds]). A window whose CRC fails is not taken: without a preamble little
+//! else tells a frame from noise that begins like one, and a wrong one would hide the right one that
+//! starts less than 142 bits behind it. All 5684 frames this reader's gate lets through in the 27
+//! recordings of such fobs have it right.
 //!
 //! **Fields**: `serial` = the 6-bit per-remote constant `(byte2 >> 2) & 0x3F`, `button` = the full
 //! button byte (bits 8..15), `counter` = a 5-bit cleartext field built from frame bits 49..53 (the
@@ -138,6 +144,11 @@ impl MazdaV1Decoder {
         if !v1_marker && !v3_marker {
             return None;
         }
+        // The 63 bits behind the sync.
+        let payload = (8..FRAME_BITS).fold(0u64, |a, i| (a << 1) | u64::from(at(self, i)));
+        if !super::mazda_v2::crc_holds(payload) {
+            return None;
+        }
 
         if polarity == 1 {
             for k in sync_pos..sync_pos + FRAME_BITS {
@@ -153,7 +164,6 @@ impl MazdaV1Decoder {
             tail = (tail << 1) | (self.bits[sync_pos + i] & 1);
         }
         // A frame Mazda V2 reads too goes out as Mazda V2's (see the module doc).
-        let payload = (8..FRAME_BITS).fold(0u64, |a, i| (a << 1) | u64::from(self.bits[sync_pos + i] & 1));
         if let Some(signal) = super::mazda_v2::frame_without_preamble(payload) {
             return Some(signal);
         }
@@ -163,7 +173,7 @@ impl MazdaV1Decoder {
             serial: Some(u32::from((b2 >> 2) & 0x3F)),
             button: Some(btn_out),
             counter: Some(u16::from(extract_cnt(data))),
-            crc_valid: false,
+            crc_valid: true,
             data,
             data_count_bit: FRAME_BITS,
             encoder_capable: true,
@@ -322,14 +332,20 @@ mod tests {
 
     const PRESET: &str = "FuriHalSubGhzPresetOok650Async";
 
-    /// 71 frame bits: sync, button, 6-bit serial + 2 bits, then filler built from `body`.
-    /// `body` = the 55 bits after the button byte (bits 16..70); bit 70 (the last) is forced to 1.
+    /// 71 frame bits: sync, button, then `body`, the 55 bits after the button byte (bits 16..70): 6-bit
+    /// serial + 2 bits and what follows. The CRC in them is made right, bit 70 (the last) is 1.
     fn frame_bits(btn: u8, body: u64) -> Vec<u8> {
         let mut bits = bits_of(0xEC, 8);
         bits.extend(bits_of(u64::from(btn), 8));
-        let mut tail = bits_of(body, 55);
-        *tail.last_mut().unwrap() = 1;
-        bits.extend(tail);
+        bits.extend(bits_of(body, 55));
+        *bits.last_mut().unwrap() = 1;
+        sealed(bits)
+    }
+
+    /// The frame with the CRC its bits ask for.
+    fn sealed(mut bits: Vec<u8>) -> Vec<u8> {
+        let payload = bits[8..].iter().fold(0u64, |a, &b| (a << 1) | u64::from(b));
+        bits.splice(54..70, bits_of(u64::from(crate::protocols::mazda_v2::crc_of(payload)), 16));
         bits
     }
 
@@ -357,12 +373,15 @@ mod tests {
         p.iter().filter_map(|&(l, us)| d.feed(l, us)).collect()
     }
 
-    // Bits 16..23 = 0b0101_1000 (serial 0b010110), 18..21 = 0,1,1,0 (v3 marker: not 1000).
-    const BODY: u64 = 0x0058_0ABC_DEF1_2345 & ((1 << 55) - 1);
+    /// What follows button 0x26 in the first press of `mazda/mazda_key3_10x_trunk.sub`, its CRC and all.
+    /// Bits 16..23 = 0b0001_0100 (serial 0b000101), 18..21 = 0,1,0,1 (v3 marker: not 1000).
+    const BODY: u64 = 0x14DE_7233_23AD << 7 | 0x51;
 
     #[test]
-    fn decodes_a_made_up_frame_sent_twice() {
+    fn decodes_a_frame_sent_twice() {
         let bits = frame_bits(0x26, BODY);
+        // (The remote's own CRC: nothing was made right.)
+        assert_eq!(bits[16..], bits_of(BODY, 55));
         let p = wire(&bits, 2, false);
         dump_sub("mazda_v1_ok", 433_920_000, PRESET, &p);
         let r = run(&p);
@@ -379,10 +398,10 @@ mod tests {
         assert_eq!(s.data_count_bit, 71);
         assert_eq!(s.extra, Some(bits[64..].iter().fold(0u64, |a, &b| (a << 1) | u64::from(b))));
         assert_eq!(s.serial, Some(((data >> 42) & 0x3F) as u32));
-        assert!(!s.crc_valid && s.encoder_capable && s.protocol_display_name.is_none());
-        // What the FoxFW oracle reports for the same pulses (Key, Serial, Btn, Cnt), twice: like
+        assert!(s.crc_valid && s.encoder_capable && s.protocol_display_name.is_none());
+        // What the FoxFW oracle reports for this frame (Key, Serial, Btn, Cnt), twice: like
         // KAT's registry it resets its decoders after each decode, so both copies are listed.
-        assert_eq!((s.data, s.serial, s.button, s.counter), (0xEC26_B015_79BD_E246, Some(44), Some(0x26), Some(24)));
+        assert_eq!((s.data, s.serial, s.button, s.counter), (0xEC26_14DE_7233_23AD, Some(5), Some(0x26), Some(8)));
         assert_eq!(crate::protocols::dd_testutil::registry_names(&p, 433_920_000), ["Mazda V1", "Mazda V1"]);
     }
 
@@ -480,7 +499,33 @@ mod tests {
         dump_sub("mazda_v1_inverted", 433_920_000, PRESET, &p);
         assert_eq!(run(&p)[0].button, Some(0x0E));
         let p = wire(&frame_bits(0x26, BODY), 2, true);
-        assert_eq!(run(&p)[0].data, 0xEC26_B015_79BD_E246);
+        assert_eq!(run(&p)[0].data, 0xEC26_14DE_7233_23AD);
+    }
+
+    /// Any one or two wrong bits behind the sync, the last bit aside, and it is no frame; the good copy behind a
+    /// damaged one is still read.
+    #[test]
+    fn a_frame_with_a_wrong_crc_is_not_taken() {
+        let good = frame_bits(0x26, BODY);
+        for i in 16..70 {
+            for k in [i, 16 + (i * 7 + 3) % 54] {
+                let mut bits = good.clone();
+                bits[i] ^= 1;
+                if k != i {
+                    bits[k] ^= 1;
+                }
+                assert!(run(&wire(&bits, 2, false)).is_empty(), "bits {i} and {k}");
+                let mut both = bits;
+                both.extend(&good);
+                let got = run(&wire(&both, 1, false));
+                assert_eq!(got.iter().map(|s| s.data).collect::<Vec<_>>(), [0xEC26_14DE_7233_23AD], "bits {i} and {k}");
+            }
+        }
+        // A frame Mazda V2 knows as well.
+        let mut bits = frame_bits(0x0A, BODY);
+        assert_eq!(run(&wire(&bits, 1, false)).len(), 1);
+        bits[40] ^= 1;
+        assert!(run(&wire(&bits, 1, false)).is_empty());
     }
 
     #[test]
@@ -505,7 +550,7 @@ mod tests {
         let mut bits = frame_bits(0x0A, BODY);
         bits[18..22].copy_from_slice(&[1, 0, 0, 0]);
         bits[37] = 1;
-        let p = wire(&bits, 2, false);
+        let p = wire(&sealed(bits), 2, false);
         dump_sub("mazda_v1_badmarker", 433_920_000, PRESET, &p);
         assert!(run(&p).is_empty(), "v1 marker without bit 37 = 0");
         // 70 bits.

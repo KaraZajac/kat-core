@@ -40,7 +40,15 @@
 //!
 //! **Gating**: ≥100 identical preamble samples immediately before the sync, the exact 8-bit sync
 //! (0xEC, or 0x13 for inverted levels), a valid button byte (one of the six codes above), and
-//! value ≠ 0 / 0xFFFFFFFF00000002. There is no CRC; `crc_valid` reports the structural checks.
+//! value ≠ 0 / 0xFFFFFFFF00000002.
+//!
+//! **Checksum** ([crc_holds]; KAT's finding, the references know none): 16 of the bits the C calls
+//! hop are a CRC-16/XMODEM (polynomial 0x1021, register 0 at the start, nothing XORed at the end),
+//! data bits 17..2. It is over 48 bits: a 1 and a 0, then the first 46 bits behind the sync (data
+//! bits 63..18). The frame's last bit (data bit 1) is not in it: 1 on every fob seen but the one with
+//! the buttons 0x04 / 0x08 / 0x10, where it is 0. All 5730 frames of the 28 recordings in IMPORTS,
+//! from nine or more fobs, have it right. `crc_valid` says whether it holds; a frame behind a full preamble whose
+//! CRC fails is still reported, as a damaged one.
 //!
 //! **Encoder** (`subghz_protocol_encoder_mazda_v2_deserialize` + `mazda_v2_build_upload`): a real
 //! rolling-code generator. It bumps idx by 1 (the C's default rolling-counter multiplier), re-stamps
@@ -767,9 +775,9 @@ impl MazdaV2Decoder {
             serial: None,
             button: Some(button),
             counter: Some(idx as u16),
-            // No CRC: preamble + sync + button validated the frame (a loaded key is not gated, as
-            // in the C; this reports the same button/value checks on it).
-            crc_valid: Self::button_is_valid(button) && value != 0 && value != INVALID_VALUE,
+            // (A loaded key is not gated, as in the C: the decoder's button and value checks are
+            // reported on it as well.)
+            crc_valid: Self::button_is_valid(button) && value != 0 && value != INVALID_VALUE && crc_holds(value >> 1),
             data: value,
             data_count_bit: MIN_COUNT_BIT,
             encoder_capable: true,
@@ -971,6 +979,21 @@ impl Default for MazdaV2Decoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether the CRC in a frame holds. `payload` = the 63 bits behind the sync: 46 bits, the CRC-16 over
+/// a 1, a 0 and those 46, and a last bit that is not in it (see the module doc).
+pub(super) fn crc_holds(payload: u64) -> bool {
+    crc_of(payload) == (payload >> 1) as u16
+}
+
+/// CRC-16/XMODEM over `10` and the first 46 of the 63 bits behind the sync.
+pub(super) fn crc_of(payload: u64) -> u16 {
+    let over = 0b10 << 46 | (payload >> 17 & ((1 << 46) - 1));
+    (0..48).rev().fold(0u16, |crc, i| {
+        let top = crc >> 15 ^ (over >> i & 1) as u16;
+        crc << 1 ^ if top == 1 { 0x1021 } else { 0 }
+    })
 }
 
 /// A frame Mazda V1's reader found (FoxFW's `mazda_v1.c`: the sync at any bit position, no
@@ -1234,7 +1257,7 @@ mod tests {
                     );
                     assert_eq!(d.button, Some((want >> 56) as u8));
                     assert_eq!(d.serial, None);
-                    assert!(d.crc_valid && d.encoder_capable);
+                    assert!(d.crc_valid == crc_holds(want >> 1) && d.encoder_capable);
                     if let Some(b7) = want_btn7 {
                         assert_eq!(MazdaV2Decoder::btn7((want >> 56) as u8), b7);
                     }
@@ -1307,6 +1330,28 @@ mod tests {
         // Preamble boundary: the run before the sync must exceed 99 samples (pairs - 1 samples).
         assert!(decode_all(&frame(KEY, 100, SYNC), false).is_empty());
         assert_eq!(decode_all(&frame(KEY, 101, SYNC), false).len(), 1);
+    }
+
+    /// Frames of three remotes in IMPORTS have a CRC that holds; with any other bit behind the sync but the last it
+    /// does not, and the frame is reported as a damaged one.
+    #[test]
+    fn the_crc_is_checked() {
+        let real = [
+            // more/mazda_key3_10x_lock.sub and more/mazda_key1_145x_lock.sub (the last bit is 1), more/mazda_f4.sub (0).
+            0x030A_7729_F969_6FF7, 0x0322_6076_D10C_EE57, 0x0249_00AB_E1F6_6B02,
+        ];
+        for payload in real {
+            assert!(crc_holds(payload), "{payload:016X}");
+            let read = |payload: u64| decode_all(&frame(payload << 1, PREAMBLE_PAIRS, SYNC), false);
+            let [good] = &read(payload)[..] else { panic!("{payload:016X} is not read") };
+            assert!(good.crc_valid && good.data == payload << 1);
+            assert!(read(payload ^ 1)[0].crc_valid, "the last bit is not in it");
+            for i in (1..55).chain([62]) {
+                let [bad] = &read(payload ^ 1 << i)[..] else { panic!("bit {i} of {payload:016X}") };
+                assert!(!bad.crc_valid && bad.data == (payload ^ 1 << i) << 1, "bit {i} of {payload:016X}");
+            }
+        }
+        assert!(!crc_holds(0) && !crc_holds((1 << 63) - 1));
     }
 
     /// The C accepts an inverted-level frame whose sync only starts like 0x13 (it checks just the

@@ -1281,26 +1281,26 @@ mazda/2007_rx8_10x_lock.sub | 433889000 | (none)
 mazda/2007_rx8_10x_trunk.sub | 433889000 | (none)
 mazda/2007_rx8_10x_unlock.sub | 433889000 | (none)
 mazda/25mazda_cx50_ll_uu_tt_pp_x2.sub | 314980000 | (none)
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723323AD/71 extra=51 sn=5 btn=26 cnt=8 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723323AD/71 extra=51 sn=5 btn=26 cnt=8 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26169E511566EC/71 extra=5 sn=5 btn=26 cnt=9 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26169E511566EC/71 extra=5 sn=5 btn=26 cnt=9 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A332A0E/71 extra=7B sn=5 btn=26 cnt=A crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A332A0E/71 extra=7B sn=5 btn=26 cnt=A crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26161D511DEF23/71 extra=73 sn=5 btn=26 cnt=B crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26161D511DEF23/71 extra=73 sn=5 btn=26 cnt=B crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723332AF/71 extra=59 sn=5 btn=26 cnt=C crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723332AF/71 extra=59 sn=5 btn=26 cnt=C crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26179E41047737/71 extra=35 sn=5 btn=26 cnt=D crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26179E41047737/71 extra=35 sn=5 btn=26 cnt=D crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A333B0C/71 extra=73 sn=5 btn=26 cnt=E crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A333B0C/71 extra=73 sn=5 btn=26 cnt=E crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26171D410CFEF8/71 extra=43 sn=5 btn=26 cnt=F crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26171D410CFEF8/71 extra=43 sn=5 btn=26 cnt=F crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614EE52734276/71 extra=63 sn=5 btn=26 cnt=10 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614EE52734276/71 extra=63 sn=5 btn=26 cnt=10 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614AE5233061D/71 extra=6B sn=5 btn=26 cnt=11 crc=0 tx=1
-mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614AE5233061D/71 extra=6B sn=5 btn=26 cnt=11 crc=0 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723323AD/71 extra=51 sn=5 btn=26 cnt=8 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723323AD/71 extra=51 sn=5 btn=26 cnt=8 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26169E511566EC/71 extra=5 sn=5 btn=26 cnt=9 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26169E511566EC/71 extra=5 sn=5 btn=26 cnt=9 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A332A0E/71 extra=7B sn=5 btn=26 cnt=A crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A332A0E/71 extra=7B sn=5 btn=26 cnt=A crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26161D511DEF23/71 extra=73 sn=5 btn=26 cnt=B crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26161D511DEF23/71 extra=73 sn=5 btn=26 cnt=B crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723332AF/71 extra=59 sn=5 btn=26 cnt=C crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DE723332AF/71 extra=59 sn=5 btn=26 cnt=C crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26179E41047737/71 extra=35 sn=5 btn=26 cnt=D crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26179E41047737/71 extra=35 sn=5 btn=26 cnt=D crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A333B0C/71 extra=73 sn=5 btn=26 cnt=E crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614DD7A333B0C/71 extra=73 sn=5 btn=26 cnt=E crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26171D410CFEF8/71 extra=43 sn=5 btn=26 cnt=F crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC26171D410CFEF8/71 extra=43 sn=5 btn=26 cnt=F crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614EE52734276/71 extra=63 sn=5 btn=26 cnt=10 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614EE52734276/71 extra=63 sn=5 btn=26 cnt=10 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614AE5233061D/71 extra=6B sn=5 btn=26 cnt=11 crc=1 tx=1
+mazda/mazda_key3_10x_trunk.sub | 433920000 | Mazda V1 | data=EC2614AE5233061D/71 extra=6B sn=5 btn=26 cnt=11 crc=1 tx=1
 mazda/mazdav1f4_oem2_lu.sub | 433920000 | Mazda V2 | data=661F64B5A4F535A/63 sn=- btn=6 cnt=49 crc=1 tx=1
 mazda/mazdav1f4_oem2_lu.sub | 433920000 | Mazda V2 | data=661F64B5A4F535A/63 sn=- btn=6 cnt=49 crc=1 tx=1
 mazda/mazdav1f4_oem2_lu.sub | 433920000 | Mazda V2 | data=A6134EB9A91870E/63 sn=- btn=A cnt=52 crc=1 tx=1

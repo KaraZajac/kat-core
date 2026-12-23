@@ -342,20 +342,20 @@ mazda/more/300x_short_unlock_b.sub | 433920000 | Mazda V2 | x44 | 22 distinct | 
 mazda/more/mazda_f2.sub | 433920000 | Mazda V0 | x27 | 23 distinct | fnv=2095808AAE50A681
 mazda/more/mazda_f2.sub | 433920000 | Mazda Siemens | x54 | 17 distinct | fnv=F4E1D7AD803C00B3
 mazda/more/mazda_f4.sub | 433920000 | Mazda V2 | x46 | 46 distinct | fnv=0FBD6F463A861CB0
-mazda/more/mazda_key0_1665x_btn5.sub | 433920000 | Mazda V1 | x216 | 108 distinct | fnv=E199593B6379F6BB
-mazda/more/mazda_key0_524x_btn5.sub | 433920000 | Mazda V1 | x1047 | 524 distinct | fnv=5676B804D3B788E9
+mazda/more/mazda_key0_1665x_btn5.sub | 433920000 | Mazda V1 | x216 | 108 distinct | fnv=5FC4580105318459
+mazda/more/mazda_key0_524x_btn5.sub | 433920000 | Mazda V1 | x1047 | 524 distinct | fnv=DDC38A9E7CB8B5C8
 mazda/more/mazda_key1_145x_lock.sub | 433920000 | Mazda V2 | x290 | 145 distinct | fnv=5C81285A5FD3B525
 mazda/more/mazda_key3_10x_lock.sub | 433920000 | Mazda V2 | x20 | 10 distinct | fnv=BE982C8B6ACF6F0D
 mazda/more/mazda_key3_10x_unlock.sub | 433920000 | Mazda V2 | x20 | 10 distinct | fnv=ADB9190A42E29C49
 mazda/more/mazda_key5_10x_lock.sub | 433920000 | Mazda V2 | x20 | 10 distinct | fnv=F3444DA38201FC65
-mazda/more/mazda_key5_10x_trunk.sub | 433920000 | Mazda V1 | x20 | 10 distinct | fnv=B6838BDC2279C5A3
+mazda/more/mazda_key5_10x_trunk.sub | 433920000 | Mazda V1 | x20 | 10 distinct | fnv=25C8BD36ADB1641D
 mazda/more/mazda_key5_10x_unlock.sub | 433920000 | Mazda V2 | x20 | 10 distinct | fnv=7781A65A7B505E85
 mazda/more/mazda_ute.sub | 433920000 | (none)
 mazda/more/mazda_ute_am_1.sub | 433920000 | (none)
 mazda/more/mazda_ute_fsk_dev476.sub | 433920000 | (none)
 mazda/more/mazda_ute_ook_1.sub | 433920000 | (none)
 mazda/more/mazda_visteon_6xl_5xu_5xa.sub | 433920000 | Mazda V2 | x24 | 12 distinct | fnv=CD0135D740034B2B
-mazda/more/mazda_visteon_6xl_5xu_5xa.sub | 433920000 | Mazda V1 | x10 | 5 distinct | fnv=CC1287CB0E4D5FC5
+mazda/more/mazda_visteon_6xl_5xu_5xa.sub | 433920000 | Mazda V1 | x10 | 5 distinct | fnv=D68C5BD2FCF43031
 mazda/more/mazda_visteon_ts.sub | 433920000 | Mazda V0 | x75 | 31 distinct | fnv=6A2EB3750BC1E497
 mazda/more/mazdaf4_oem_300lck.sub | 433920000 | Mazda V2 | x599 | 300 distinct | fnv=B063124358BB3CD3
 mazda/more/mazdaf4_oem_300ulk.sub | 433920000 | Mazda V2 | x630 | 317 distinct | fnv=45E7ABD0DADC5CA8

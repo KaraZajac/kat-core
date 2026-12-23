@@ -341,7 +341,7 @@ pub(super) const NO_CHECKSUM: &[&str] = &[
     // Key files only: the file never holds the frame's CRC byte (see fiat_marelli.rs).
     "MARELLI",
     // FoxFW decoders whose C has no integrity check (structural gates, button whitelists, framing bytes).
-    "Honda V10", "Renault V2", "Opel V0", "LDV V0", "Mazda V1", "Mitsubishi V1", "Nissan V0",
+    "Honda V10", "Renault V2", "Opel V0", "LDV V0", "Mitsubishi V1", "Nissan V0",
     "BMW V2", "BMW/Mini V3", "BMW CAS3", "Toyota (FoxFW)",
     // rtl_433 ports whose C has no integrity check.
     "Alps-FWB1U545", "Audiovox-PROOE3B", "CodeAlarm-FRDPC2002", "Opel-Mokka", "Cardin-S466",

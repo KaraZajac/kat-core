@@ -3,6 +3,20 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **Mazda V1 and V2: the frame's checksum is checked.** The references know none, but 16 of the bits they call a rolling
+  part are a CRC-16/XMODEM over the button, the remote and the counter. All 5,730 frames of the 28 Mazda recordings in
+  the library have it right, and of 6,000 frames with one to three bits turned over none did. Mazda V2 shows a damaged
+  frame as one that fails; Mazda V1's reader, which needs no preamble, no longer takes one for a frame.
+
+### Fixed
+
+- `analysis::check`: with a stop bit behind it, a checksum could be placed one bit late when by chance one of its own bits
+  never changed. A starting value that a usual one becomes after a few bits says where it is.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added
