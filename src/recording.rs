@@ -14,6 +14,7 @@ use std::sync::{Once, OnceLock};
 use crate::capture::{Capture, RfModulation, StoredLevelDuration};
 use crate::export::flipper::{parse_sub_content, SubContent};
 use crate::lines::{self, Line};
+use crate::parts;
 use crate::protocols::{self, DecodedSignal, ProtocolRegistry, ProtocolTiming};
 use crate::radio::dsp::IqFormat;
 use crate::radio::iq_file::{parse_name_hints, sidecar_hints, IqFileSpec, MAX_FILE_RATE, MIN_FILE_RATE};
@@ -199,7 +200,7 @@ fn load_keys() {
 }
 
 /// The decoders, asked for their timing only; one set serves every recording.
-fn registry() -> &'static ProtocolRegistry {
+pub(crate) fn registry() -> &'static ProtocolRegistry {
     static REGISTRY: OnceLock<ProtocolRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         load_keys();
@@ -741,11 +742,25 @@ impl Recording {
             if let Some((n, first)) = inside.next() {
                 let last = inside.next_back().map_or(first, |(_, f)| f);
                 out.push(burst(first.start_us.max(a), last.end_us.clamp(a + 1, z.max(a + 1)), Some(n)));
-            } else if i - start >= 24 && clocks.iter().any(|&te| keeps_clock(&self.pulses[start..i], te)) {
-                out.push(burst(a, z, self.repeated(start..i)));
+            } else if let Some(at) = clocks.iter().find_map(|&te| self.on_the_clock(start..i, te)) {
+                out.push(burst(self.starts[at.start], self.starts[at.end], self.repeated(at)));
             }
         }
         out
+    }
+
+    /// The part of the pulses `at` that keeps a clock of `te`, without the noise before and after it.
+    fn on_the_clock(&self, at: Range<usize>, te: u32) -> Option<Range<usize>> {
+        let kept = parts::regular(&self.pulses[at.clone()]);
+        let (mut from, mut to) = (at.start + kept.first()?.start, at.start + kept.last()?.end);
+        // The windows end anywhere: on to the last pulse that belongs.
+        while from > at.start && on_clock(&self.pulses[from - 1], te) {
+            from -= 1;
+        }
+        while to < at.end && on_clock(&self.pulses[to], te) {
+            to += 1;
+        }
+        keeps_clock(&self.pulses[from..to], te).then_some(from..to)
     }
 
     /// The frame read just before or after these pulses whose bits they carry.

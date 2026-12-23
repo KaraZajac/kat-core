@@ -25,8 +25,9 @@ There are two libraries here, always of the same version:
 | `radio` | The receive pipeline (IQ to bursts to pulses), filters, IQ file formats, CC1101 presets, transmit waveforms, a Flipper Zero's command line |
 | `recording` | A recording opened for looking at, or growing while a radio listens: pulses, frames and button presses on one time line |
 | `lines` | Where each bit of a frame lies in time |
+| `parts` | The presses in a recording and the signals no decoder reads, each with its copies, measured |
 | `spectrum` | The spectrum over time of an IQ recording or of live samples, and a burst's carrier up close |
-| `analysis` | The Analyze and Compare reports: pulse widths, clock, line coding, what changes between presses |
+| `analysis` | The Analyze and Compare reports: pulse widths, clock, line coding, what changes between presses. `analysis::clock` lays a clock through pulses, `analysis::reverse` reads an unknown signal by rules set by hand |
 | `export` | Flipper `.sub` and KAT `.fob` files |
 | `keystore` | Manufacturer keys, and the user's own key files |
 | `capture`, `vuln_db` | A received signal with everything known about it, and the published vulnerabilities by car |

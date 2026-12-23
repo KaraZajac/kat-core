@@ -11,7 +11,7 @@
 
 use super::timing::{self, Cluster, LineCoding, TeEstimate, TimingReport};
 use crate::capture::{RfMeasurement, RfModulation, StoredLevelDuration};
-use crate::protocols::ProtocolTiming;
+use crate::protocols::{self, ProtocolRegistry, ProtocolTiming};
 
 mod bits;
 mod render;
@@ -71,6 +71,41 @@ pub struct KnownTiming {
     /// Line coding and modulation as the protocol table names them ("PWM", "AM").
     pub coding: String,
     pub rf: String,
+}
+
+/// The timing of every protocol in `registry`, for [`analyze`] and [`similar`].
+pub fn known_timings(registry: &ProtocolRegistry) -> Vec<KnownTiming> {
+    let mut known = Vec::new();
+    for name in registry.list_protocols() {
+        let (Some(decoder), info) = (registry.get(name), protocols::info::lookup(name)) else { continue };
+        for t in std::iter::once(decoder.timing()).chain(decoder.timing_variants()) {
+            known.push(KnownTiming {
+                name,
+                te_short: t.te_short,
+                te_long: t.te_long,
+                te_delta: t.te_delta,
+                coding: info.map(|i| i.encoding.to_string()).unwrap_or_default(),
+                rf: info.map(|i| i.rf.to_string()).unwrap_or_default(),
+            });
+        }
+    }
+    known
+}
+
+/// Up to `most` of the `known` timings whose short and long pulses (µs) are both within their own tolerance of
+/// these, the nearest first. `long` None: only the short ones are compared.
+pub fn similar(known: &[KnownTiming], short: f64, long: Option<f64>, most: usize) -> Vec<KnownTiming> {
+    let mut found: Vec<(f64, &KnownTiming)> = known
+        .iter()
+        .filter_map(|k| {
+            let delta = f64::from(k.te_delta.max(1));
+            let ds = (f64::from(k.te_short) - short).abs();
+            let dl = long.map_or(0.0, |l| (f64::from(k.te_long) - l).abs());
+            (ds <= delta && dl <= delta).then_some((ds + dl, k))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.name.cmp(b.1.name)));
+    found.into_iter().take(most).map(|(_, k)| k.clone()).collect()
 }
 
 /// How the data is put on the carrier.
@@ -325,7 +360,7 @@ impl SignalReport {
 
     /// The measured short and long widths (µs) to look protocols up by: the TE, and the mean of the
     /// levels' long widths.
-    fn measured_widths(&self) -> Option<(f64, Option<f64>)> {
+    pub fn measured_widths(&self) -> Option<(f64, Option<f64>)> {
         let te = self.te()?.te_us;
         let longs: Vec<f64> = [self.high, self.low].iter().flatten().filter_map(|w| w.long).collect();
         let long = (!longs.is_empty()).then(|| longs.iter().sum::<f64>() / longs.len() as f64);
@@ -335,17 +370,6 @@ impl SignalReport {
     /// Registered protocols whose short and long widths are both within their own tolerance of the
     /// measured ones, nearest first.
     fn similar_to(&self, known: &[KnownTiming]) -> Vec<KnownTiming> {
-        let Some((short, long)) = self.measured_widths() else { return Vec::new() };
-        let mut found: Vec<(f64, &KnownTiming)> = known
-            .iter()
-            .filter_map(|k| {
-                let delta = f64::from(k.te_delta.max(1));
-                let ds = (f64::from(k.te_short) - short).abs();
-                let dl = long.map_or(0.0, |l| (f64::from(k.te_long) - l).abs());
-                (ds <= delta && dl <= delta).then_some((ds + dl, k))
-            })
-            .collect();
-        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.name.cmp(b.1.name)));
-        found.into_iter().take(MAX_SIMILAR).map(|(_, k)| k.clone()).collect()
+        self.measured_widths().map(|(short, long)| similar(known, short, long, MAX_SIMILAR)).unwrap_or_default()
     }
 }

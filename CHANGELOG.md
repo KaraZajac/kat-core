@@ -3,6 +3,25 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.2.0] - 2026-12-22
+
+### Added
+
+- `parts`: what a recording holds, one press or unknown signal at a time, each with its copies. A signal no decoder
+  reads is told from noise by its pulses, which keep to a few lengths. `parts::measure` gives its pulse widths, its
+  clock, its line code and the protocols with like timing.
+- `analysis::clock`: a clock laid through pulses, with how far each change of level is off its tick and by how much
+  the receiver made one level longer than the other.
+- `analysis::reverse`: an unknown signal's pulses read by a clock, a line code and a place to begin, and its bursts
+  lined up under each other. `guess` finds those by itself: for 125 protocols in KAT's library it gave the bits the
+  decoder reads in 92 % of the frames, without being told anything about them. `columns` says which bits count,
+  belong to the button, or change without a pattern.
+- `analysis::signal::known_timings` and `similar`: protocols by the length of their pulses.
+
+### Changed
+
+- `recording`: a burst nothing reads no longer includes the noise before it and after it.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

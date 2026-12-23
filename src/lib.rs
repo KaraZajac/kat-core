@@ -22,6 +22,7 @@ pub mod export;
 pub mod gpu;
 pub mod keystore;
 pub mod lines;
+pub mod parts;
 pub mod protocols;
 pub mod radio;
 pub mod recording;
