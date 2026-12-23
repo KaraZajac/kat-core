@@ -18,6 +18,44 @@ pub struct KeyFile {
     read: fn(&[u8]) -> Held,
 }
 
+impl KeyFile {
+    /// Its keys are lines of text, and [`add`] can write another.
+    pub fn has_lines(&self) -> bool {
+        !self.file.ends_with(".bin")
+    }
+
+    /// Whether `line` is one it can hold.
+    pub fn takes(&self, line: &str) -> bool {
+        let held = (self.read)(line.trim().as_bytes());
+        self.has_lines() && !line.trim().contains('\n') && held.keys == 1 && held.wrong.is_empty() && held.problem.is_none()
+    }
+}
+
+/// Write one more line to a key file in `dir`, which only its owner can read. The error is for the person who adds it.
+pub fn add(dir: &Path, file: &KeyFile, line: &str) -> Result<(), String> {
+    use std::io::Write;
+    let line = line.trim();
+    if !file.takes(line) {
+        return Err(format!("This is not a line for {}. It is written so: {}.", file.file, file.line));
+    }
+    let path = dir.join(file.file);
+    let before = text(&std::fs::read(&path).unwrap_or_default());
+    if before.lines().any(|l| l.trim() == line) {
+        return Err("It is in the file already.".into());
+    }
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut f = open_key_file_append(&path)?;
+        if before.is_empty() && file.file == USER_KEYSTORE_FILE {
+            writeln!(f, "Filetype: Flipper SubGhz Keystore File\nVersion: 0\nEncryption: 0")?;
+        } else if !before.is_empty() && !before.ends_with('\n') {
+            writeln!(f)?;
+        }
+        writeln!(f, "{line}")
+    };
+    write().map_err(|e| format!("{} could not be written: {e}", path.display()))
+}
+
 /// What is in a key file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Held {
@@ -231,6 +269,16 @@ mod tests {
                 assert_eq!(held.names, names, "{name}");
             }
         }
+        // One more line, if it is one.
+        let of = |name: &str| FILES.iter().find(|f| f.file == name).unwrap();
+        let keys = |name: &str| look(&dir).into_iter().find(|(f, _)| f.file == name).and_then(|(_, h)| h).map_or(0, |h| h.keys);
+        assert!(add(&dir, of(JLR_KEYS_FILE), "0011").unwrap_err().contains("32 hex digits"));
+        add(&dir, of(JLR_KEYS_FILE), " FFEEDDCCBBAA99887766554433221100:Another ").unwrap();
+        assert_eq!((keys(JLR_KEYS_FILE), add(&dir, of(JLR_KEYS_FILE), "FFEEDDCCBBAA99887766554433221100:Another").is_err()), (3, true));
+        assert!(!of("nice_flor_s.bin").takes("00") && !of(JLR_KEYS_FILE).takes("# a remark"));
+        std::fs::remove_file(dir.join(USER_KEYSTORE_FILE)).unwrap();
+        add(&dir, of(USER_KEYSTORE_FILE), "0011223344556677:1:Somebody").unwrap();
+        assert_eq!((keys(USER_KEYSTORE_FILE), look(&dir)[0].1.as_ref().unwrap().wrong.len()), (1, 0));
         std::fs::write(dir.join(USER_KEYSTORE_FILE), "Encryption: 1\n").unwrap();
         assert!(look(&dir)[0].1.as_ref().unwrap().problem.as_ref().unwrap().starts_with("Encrypted keystore"));
         std::fs::remove_dir_all(&dir).unwrap();

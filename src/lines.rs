@@ -127,7 +127,8 @@ fn find(runs: &[Vec<Symbol>], needles: &[(Vec<bool>, usize)], least: usize) -> O
 }
 
 /// The bit patterns that would show where the frame is, with the frame's length: the decode's data
-/// (its first 64 bits when it is longer), as it stands, without leading zero bytes, and reversed.
+/// (its first 64 bits when it is longer), as it stands, without leading zero bytes, reversed, and as some decoders
+/// have it.
 fn needles(signal: &DecodedSignal) -> Vec<(Vec<bool>, usize)> {
     let n = signal.data_count_bit;
     let bits = |v: u64, n: usize| (0..n).rev().map(|i| (v >> i) & 1 == 1).collect::<Vec<bool>>();
@@ -141,6 +142,15 @@ fn needles(signal: &DecodedSignal) -> Vec<(Vec<bool>, usize)> {
     let mut back = bits(signal.data, short);
     back.reverse();
     out.push((back, n));
+    // Bits that stand at the top of the word, and the last of them can be lost in the pause (Mazda V2).
+    if n > MIN_NEEDLE && n < 64 && signal.data & ((1 << (64 - n)) - 1) == 0 {
+        out.push((bits(signal.data >> (64 - n), n), n));
+        out.push((bits(signal.data >> (65 - n), n - 1), n - 1));
+    }
+    // A decoder's sync word can be made of pulses that are no bits (Mazda V1).
+    if n > 64 {
+        out.push((bits(signal.data, 56), n - 8));
+    }
     // A pattern of one value fits any preamble.
     out.retain(|(b, _)| b.len() >= MIN_NEEDLE && b.iter().any(|x| *x != b[0]));
     out

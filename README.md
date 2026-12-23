@@ -59,9 +59,9 @@ argument is `SOAPY_HELPER_FLAG`.
 
 ```toml
 [dependencies]
-kat-core = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.3.0" }
+kat-core = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.4.0" }
 # with radios:
-kat-radio = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.3.0" }
+kat-radio = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.4.0" }
 ```
 
 ```rust

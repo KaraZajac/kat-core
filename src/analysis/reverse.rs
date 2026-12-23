@@ -1109,6 +1109,25 @@ pub fn guess(bursts: &[Burst], hint: Option<Code>, clock: Option<(f64, f64)>) ->
     best.map(|(r, _)| r)
 }
 
+/// [`guess`] for a signal a decoder reads: `word` are bits it has, and the rules are the ones by which those are read, 0 and 1
+/// as the decoder has them. Any Manchester signal can be read as differential Manchester too, and only one of the two is what
+/// was sent: a checksum of the one is not whole in the other. None: no rules give these bits.
+pub fn guess_as(bursts: &[Burst], hint: Option<Code>, clock: Option<(f64, f64)>, word: &[bool]) -> Option<Rules> {
+    // (As few as these can be there by chance. Of a long word the beginning is enough: a decoder can leave bits out.)
+    let word = &word[..word.len().min(40)];
+    if word.len() < 20 || word.iter().all(|b| *b == word[0]) {
+        return None;
+    }
+    let as_it_is = |rules: Rules| -> Option<Rules> {
+        let table = read(bursts, &rules);
+        let has = |over: bool| table.rows.iter().take(12).any(|r| r.bits.windows(word.len()).any(|w| w.iter().zip(word).all(|(a, b)| *a == Some(*b != over))));
+        if has(false) { Some(rules) } else if has(true) { Some(Rules { flip: !rules.flip, ..rules }) } else { None }
+    };
+    let some = sample(bursts);
+    // (What suits the bursts best need not be the code they are in.)
+    guess(bursts, hint, clock).and_then(as_it_is).or_else(|| Code::ALL.into_iter().find_map(|code| as_it_is(best_of(&some, code, clock)?.0)))
+}
+
 /// The clock near `rules`' that leaves the fewest bits without sense: the middle of the best ones.
 pub fn find_clock(bursts: &[Burst], rules: &Rules) -> f64 {
     let some = sample(bursts);
@@ -1151,6 +1170,24 @@ mod tests {
 
     fn halves(bits: &[bool]) -> Vec<bool> {
         bits.iter().flat_map(|b| [*b, !*b]).collect()
+    }
+
+    /// Manchester is differential Manchester as well: the decoder's bits say which of the two it is, and which way round.
+    #[test]
+    fn the_decoders_bits_say_which_code_it_is() {
+        let burst = |data: u64| Burst { pulses: wire(&[(&halves(&[bits(0xFF00, 16), bits(data, 48)].concat()), 0)], 400, 30), press: data as usize & 0xFF };
+        let all: Vec<Burst> = DATA.iter().map(|d| burst(*d)).collect();
+        for hint in [Some(Code::Differential), Some(Code::Manchester), None] {
+            let r = guess_as(&all, hint, Some((400.0, 30.0)), &bits(DATA[1], 48)).unwrap();
+            assert_eq!(r.code, Code::Manchester, "{hint:?}");
+            let row = &read(&all, &r).rows[1];
+            assert!(values(&row.bits).windows(48).any(|w| w == bits(DATA[1], 48)), "{hint:?}");
+            // What differs from one bit to the next is differential Manchester's.
+            let steps: Vec<bool> = bits(DATA[1], 48).windows(2).map(|w| w[0] != w[1]).collect();
+            assert_eq!(guess_as(&all, hint, Some((400.0, 30.0)), &steps).map(|r| r.code), Some(Code::Differential), "{hint:?}");
+        }
+        assert!(guess_as(&all, None, Some((400.0, 30.0)), &bits(0x1234_5678, 32)).is_none(), "nobody sent that");
+        assert!(guess_as(&all, None, Some((400.0, 30.0)), &bits(DATA[1], 48)[..12]).is_none(), "too few to tell");
     }
 
     fn values(row: &[Bit]) -> Vec<bool> {

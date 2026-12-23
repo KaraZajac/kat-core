@@ -478,6 +478,10 @@ mod tests {
         // Honda V1 carries a 16-bit counter (honda_v1.c builds the key from serial, button and
         // counter); ProtoPirate labels it "Rolling Code". KAT 1.4 said "Fixed Code".
         ("Honda V1", "encryption", "Rolling Code"),
+        // 2026-12: the bits these decoders read are plain Manchester's in every recording of the library (15 Mazda V2
+        // remotes, 14 Honda V1 ones); 1.4 had the words of the references' comments.
+        ("Honda V1", "coding", "Manchester"),
+        ("Mazda V2", "coding", "Manchester"),
         // The bare registry name had no metadata (its captures are always "KeeLoq (<mf>)").
         ("KeeLoq", "coding", "PWM"),
         ("KeeLoq", "rf", "AM"),

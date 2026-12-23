@@ -273,6 +273,23 @@ fn same_clock(a: f64, b: f64) -> bool {
     [0.5, 1.0, 2.0].iter().any(|k| (a / b / k - 1.0).abs() < 0.15)
 }
 
+/// The rules by which the bursts of one kind of signal are read (`of`: its parts, as [`kinds`] has them): the ones that give the
+/// decoder's bits, 0 and 1 as it has them, or for a signal nothing reads those that suit it best. `clock`: the time between
+/// ticks and the skew (µs), where one is known.
+pub fn rules(rec: &Recording, parts: &[Part], of: &[usize], bursts: &[reverse::Burst], clock: Option<(f64, f64)>) -> Option<Rules> {
+    let frames = || of.iter().filter_map(|&i| parts.get(i)).flat_map(|p| &p.copies).filter_map(|c| c.frame);
+    let hint = match frames().next() {
+        Some(f) => protocols::protocol_info(&rec.frames[f].protocol).and_then(|i| reverse::Code::of(i.encoding)),
+        None => of.first().and_then(|&i| reverse::Code::guessed(&measure(rec, parts.get(i)?).report.timing.coding)),
+    };
+    // A copy that was received badly has no such rules: another one does.
+    let read = frames().take(12).filter_map(|f| rec.line(f)).filter(|l| l.matched).take(3).find_map(|l| {
+        let word: Vec<bool> = l.frame().iter().map(|s| s.bit).collect();
+        reverse::guess_as(bursts, hint, clock, &word)
+    });
+    read.or_else(|| reverse::guess(bursts, hint, clock))
+}
+
 /// The parts by kind: the presses of each remote, and the unread signals that are sent alike. The kinds are in the
 /// order they are first heard, and so are the parts of each.
 pub fn kinds(rec: &Recording, parts: &[Part]) -> Vec<Vec<usize>> {

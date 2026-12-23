@@ -194,7 +194,7 @@ pub struct Recording {
     pub frames: Vec<Frame>,
     pub presses: Vec<Press>,
     pub bursts: Vec<Burst>,
-    /// What was wrong with the file, when it could still be read.
+    /// What there is to say about the file: what was wrong with it, when it could still be read.
     pub note: Option<String>,
     /// What a `.fob` says of the car, and when it was recorded.
     pub about: Option<FobMetadata>,
@@ -268,7 +268,7 @@ fn open_sub(path: &Path, name: String) -> Result<Recording, String> {
             r.modulation = sub.preset.as_ref().and_then(|p| p.rf());
             r.preset = sub.preset.as_ref().map(|p| p.label());
             r.rf_preset = sub.preset.clone();
-            r.note = sub.damage.as_ref().map(|d| d.to_string());
+            r.note = sub.damage.as_ref().map(|d| d.to_string().replacen("damaged", "Damaged", 1));
             for p in &sub.pairs {
                 r.push(LevelDuration::new(p.level, p.duration_us));
             }
@@ -322,6 +322,13 @@ fn open_fob(path: &Path, name: String) -> Result<Recording, String> {
     if let (true, Some(protocol)) = (r.frames.is_empty(), &c.protocol) {
         let number = c.serial.map_or(String::new(), |s| format!(" {s:X}"));
         r.note = Some(format!("The file says this is {protocol}{number}, but no decoder reads that in its pulses"));
+    }
+    // KAT keeps the last frame it has sent for a remote with its first recording.
+    let first = r.frames.iter().find(|f| f.signal.serial.is_some() && f.signal.serial == c.serial && f.signal.data_count_bit == c.data_count_bit);
+    if let (Some(f), Some(counter)) = (first, c.counter) {
+        if r.frames.iter().all(|f| f.signal.data != c.data) && f.signal.counter.is_some_and(|own| own != counter) {
+            r.note = Some(format!("KAT has sent later codes of this remote: its counter is at {counter:04X}"));
+        }
     }
     Ok(r)
 }

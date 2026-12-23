@@ -74,7 +74,7 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     decoder: "Honda V1",
     aliases: &[],
     name_prefix: None,
-    encoding: Coding::Pwm,
+    encoding: Coding::Manchester,
     rf: Rf::AM,
     encryption: "Rolling Code",
     make: "Honda/Acura",

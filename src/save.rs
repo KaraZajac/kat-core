@@ -226,7 +226,13 @@ mod tests {
                     assert_eq!(back.rf_preset, rec.rf_preset);
                 }
                 if format == Format::Fob {
-                    assert_eq!((back.about.as_ref(), back.recorded), (Some(&car), Some(c.timestamp)));
+                    assert_eq!((back.about.as_ref(), back.recorded, back.note.as_ref()), (Some(&car), Some(c.timestamp), None));
+                    // A press that KAT has gone on from: the file says how far.
+                    if let Some(counter) = c.counter {
+                        let later = Capture { counter: Some(counter.wrapping_add(3)), data: c.data ^ 0x30, ..c.clone() };
+                        save(&later, format, &car, &path).unwrap();
+                        assert!(open(&path).unwrap().note.is_some_and(|n| n.ends_with(&format!("{:04X}", counter.wrapping_add(3)))));
+                    }
                     // Saved once more, the car goes along.
                     let again = capture(&back, parts(&back).first(), Some(0));
                     assert_eq!((again.year.as_deref(), again.model.as_deref()), (Some("2016"), Some("Escape SE")));

@@ -3,7 +3,7 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-23
 
 ### Added
 
@@ -19,8 +19,19 @@ All notable changes to kat-core are documented here. What changed before it was 
 - `protocols::catalogue`: what there is to know of every protocol without a signal of it, for a program's pages.
 - `analysis::values`: where in a remote's frames its number, its button and its counter stand, found by comparing the
   frames with what the decoder reads.
+- `analysis::reverse::guess_as` and `parts::rules`: a signal that a decoder reads is read by the line code that gives the
+  decoder's bits. Any Manchester signal can be read as differential Manchester too; a checksum of the one is not whole
+  in the other, and half the frames made by it were wrong.
+
+### Changed
+
+- The line code KAT gives for Mazda V2 and Honda V1 is Manchester, and for Subaru V2 differential Manchester: those are the
+  codes in which their decoders' bits are found in all recordings. The decoders read and send as before.
 
 ### Fixed
+
+- `lines`: the bits of Mazda V1 and V2, Kia V6 and a few others are found where the decoder has them, at the top of its
+  word or behind a sync word that is no bits: 33,522 of the library's 37,766 frames (27,775 before).
 
 - `analysis::check`: with a stop bit behind it, a checksum could be placed one bit late when by chance one of its own bits
   never changed. A starting value that a usual one becomes after a few bits says where it is.

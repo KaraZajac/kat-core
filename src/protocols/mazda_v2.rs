@@ -106,7 +106,7 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     decoder: "Mazda V2",
     aliases: &[],
     name_prefix: None,
-    encoding: Coding::DifferentialManchester,
+    encoding: Coding::Manchester,
     rf: Rf::Both,
     encryption: "Rolling Code",
     make: "Mazda",

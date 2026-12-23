@@ -34,6 +34,9 @@ pub mod storage;
 pub mod testing;
 pub mod vuln_db;
 
+/// The library's version, for a program to show.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// "s" unless there is exactly one.
 fn plural(n: usize) -> &'static str {
     if n == 1 {

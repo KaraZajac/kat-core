@@ -39,7 +39,7 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     decoder: "Subaru V2",
     aliases: &[],
     name_prefix: None,
-    encoding: Coding::Manchester,
+    encoding: Coding::DifferentialManchester,
     rf: Rf::AM,
     encryption: "Rolling Code (encrypted)",
     make: "Subaru",
