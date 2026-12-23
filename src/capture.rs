@@ -366,11 +366,11 @@ impl Capture {
 
     /// Whether this capture's frame had a checksum (or another check) KAT verifies: unknown
     /// signals and protocols without one have none, and some decoders check only some of their
-    /// frames (`protocols::info::has_checksum_for`).
+    /// frames (`protocols::info::has_checksum_for`; the rule is that of `protocols::check_of`).
     pub fn crc_checked(&self) -> bool {
         self.protocol
             .as_deref()
-            .is_some_and(|p| crate::protocols::has_checksum_for(p, self.data_count_bit, self.data_extra))
+            .is_some_and(|p| self.crc_valid || crate::protocols::has_checksum_for(p, self.data_count_bit, self.data_extra))
             // A frame of the older PSA code: its check is inside the enciphered block (applied while
             // deciphering, when a key table is loaded), so there is no CRC to show.
             && !self.psa_older_code().is_some_and(|(_, remote)| remote.is_some())

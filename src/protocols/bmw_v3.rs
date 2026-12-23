@@ -59,10 +59,14 @@
 //! `b9` matches (all 8 bits, or the 7 that come through when the last bit runs into the gap after
 //! the frame, as on most E60 copies). A checked frame is reported for any CAS3 type (`b1` bits
 //! 7..5 = 000, 010 or 100); an unchecked one keeps FoxFW's whitelist, so every frame FoxFW reports
-//! is still reported. `counter` is `b8`, not FoxFW's bits 31..16.
+//! is still reported. `counter` is `b8`, not FoxFW's bits 31..16. In the seven recordings `b9` is
+//! right in 1074 of 1107 frames; the other 33 are copies cut short or damaged, each beside a right one
+//! of the same press, and 4 of them name a remote that is not there.
 //!
 //! **KAT fields**: `data` = the 64-bit payload `b1..b8`, `data_count_bit` = 64, `button` = `b1`,
-//! `serial` = `b2 b3`, `counter` = `b8`, `crc_valid` = the `b9` check.
+//! `serial` = `b2 b3`, `counter` = `b8`, `crc_valid` = the `b9` check, `extra` = `b9` as it came when it
+//! is wrong. Without either, the frame ended before its check (or is a key file, which has no `b9`): it
+//! is shown as not checked, not as failed.
 //!
 //! **Keystore (verify / counter recovery / encode)** — like JLR, Audi BCM2 and the PSA older code,
 //! KAT ships no BMW keys and reads them only from the owner's own module. A fob's HITAG2 secrets go
@@ -147,6 +151,9 @@ pub struct BmwV3Decoder {
     te_last: u32,
     /// The bits after the payload (the XOR byte `b9`), MSB first.
     check: u8,
+    /// This decoder reported on the last pulse, and that was the pause before the next copy: the registry's
+    /// reset that follows must not forget it.
+    just_emitted: bool,
 }
 
 /// Valid buttons of the C (`bmw_v3_button_valid`), kept for frames without a check.
@@ -303,6 +310,7 @@ impl BmwV3Decoder {
             nbit: 0,
             te_last: 0,
             check: 0,
+            just_emitted: false,
         }
     }
 
@@ -355,12 +363,15 @@ impl BmwV3Decoder {
         if self.nbit < DATA_BITS {
             return None;
         }
-        let checked = check_matches(self.data, self.check, self.nbit - DATA_BITS);
+        let came = self.nbit - DATA_BITS;
+        let checked = check_matches(self.data, self.check, came);
+        let wrong = !checked && came >= MIN_CHECK_BITS;
         let b1 = (self.data >> 56) as u8;
         let report = if checked { cas3_type_valid(b1) } else { button_valid(b1) };
         report.then(|| {
             let mut sig = DecodedSignal {
                 crc_valid: checked,
+                extra: wrong.then(|| u64::from(self.check) << (8 - came)),
                 ..signal(self.data)
             };
             // A frame that passed the XOR check can be authenticated against a loaded key.
@@ -396,7 +407,13 @@ impl ProtocolDecoder for BmwV3Decoder {
         super::ANY_FREQUENCY
     }
 
+    /// The registry's reset after this decoder's own report keeps the pause it reported on: that is the
+    /// one before the next copy. (A copy usually loses its last bit in the pause and so ends there. With
+    /// the pause forgotten, only every second copy of such a press was read.)
     fn reset(&mut self) {
+        if std::mem::take(&mut self.just_emitted) {
+            return;
+        }
         self.step = Step::Reset;
         self.data = 0;
         self.nbit = 0;
@@ -411,11 +428,13 @@ impl ProtocolDecoder for BmwV3Decoder {
         } else {
             None
         };
+        self.just_emitted = false;
         self.reset();
         out
     }
 
     fn feed(&mut self, level: bool, duration: u32) -> Option<DecodedSignal> {
+        self.just_emitted = false;
         match self.step {
             Step::Reset => {
                 if !level && duration > GAP {
@@ -449,6 +468,7 @@ impl ProtocolDecoder for BmwV3Decoder {
                     self.step = Step::Reset;
                     if !level && duration > GAP {
                         self.start_gap();
+                        self.just_emitted = out.is_some();
                     }
                     return out;
                 }
@@ -663,6 +683,46 @@ mod tests {
                 assert_eq!(d.data_count_bit, 64);
             }
         }
+    }
+
+    /// Every copy of a press is read, also when each ends in the pause before the next one, through
+    /// the registry, which resets the decoders after every frame.
+    #[test]
+    fn the_copy_after_one_that_ended_in_the_pause_is_read() {
+        let mut reg = crate::protocols::ProtocolRegistry::new();
+        for came in 1..=8 {
+            let mut wire: Vec<LevelDuration> = Vec::new();
+            for p in (0..6).flat_map(|_| with_check(E60_C0, 0x49, came)).chain([LevelDuration::new(false, 16_000)]) {
+                match wire.last_mut() {
+                    Some(last) if last.level == p.level => last.duration_us += p.duration_us,
+                    _ => wire.push(p),
+                }
+            }
+            let got = reg.process_signal_stream_rf_located(&wire, 433_920_000, Some(crate::capture::RfModulation::FM));
+            assert_eq!(got.len(), 6, "{came} bits of the check");
+            assert!(got.iter().all(|(name, d, _)| name == NAME && d.data == E60_C0 && d.crc_valid == (came >= 7)));
+        }
+    }
+
+    /// What is shown of the check: held, failed, or not received.
+    #[test]
+    fn a_wrong_check_is_not_a_missing_one() {
+        let shown = |wire: &[LevelDuration]| {
+            let got = decode_all(&mut BmwV3Decoder::new(), wire);
+            assert_eq!(got.len(), 1);
+            (crate::protocols::check_of(NAME, &got[0]), got[0].extra)
+        };
+        assert_eq!(shown(&with_check(E60_C0, 0x49, 8)), (Some(true), None));
+        assert_eq!(shown(&with_check(E60_C0, 0x49, 7)), (Some(true), None), "the last bit lost in the gap");
+        assert_eq!(shown(&with_check(E60_C0, 0x4B, 8)), (Some(false), Some(0x4B)));
+        assert_eq!(shown(&with_check(E60_C0, 0x4B, 7)), (Some(false), Some(0x4A)));
+        for bits in 1..7 {
+            assert_eq!(shown(&with_check(E60_C0, 0x49, bits)), (None, None), "{bits} bits of it came");
+        }
+        assert_eq!(shown(&testing::frame(E60_C0)), (None, None));
+        let dec = BmwV3Decoder::new();
+        let saved = dec.from_flipper_key(&dec.to_flipper_key(&signal(E60_C0)).unwrap()).unwrap();
+        assert_eq!(crate::protocols::check_of(NAME, &saved), None, "a key file has no check byte");
     }
 
     /// A frame cut off by the end of the input (no pulse after it) is reported by `flush`.

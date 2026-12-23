@@ -1,16 +1,16 @@
 bmw/more/2004_bmwe60_868_fm_cl.sub | 868350000 | BMW/Mini V3 | x61 | 7 distinct | fnv=36D137C17D0014F9
-bmw/more/bmw_fzv_40_close_clean.sub | 433920000 | BMW FZV | x44 | 22 distinct | fnv=48ECAE91F35E9229
-bmw/more/bmw_fzv_40_open_clean.sub | 433920000 | BMW FZV | x40 | 20 distinct | fnv=0DEC43490BB6B429
-bmw/more/bmw_fzv_40_trunk_clean.sub | 433920000 | BMW FZV | x46 | 23 distinct | fnv=7F78EAACBC57D1E5
+bmw/more/bmw_fzv_40_close_clean.sub | 433920000 | BMW FZV | x44 | 22 distinct | fnv=DB9A675E46D99001
+bmw/more/bmw_fzv_40_open_clean.sub | 433920000 | BMW FZV | x40 | 20 distinct | fnv=3098673AAA0762E1
+bmw/more/bmw_fzv_40_trunk_clean.sub | 433920000 | BMW FZV | x46 | 23 distinct | fnv=5614657E2B2C32E5
 bmw/more/bmw_working.sub | 433139465 | BMW | x173 | 44 distinct | fnv=B33AC07B54BC418C
-bmw/more/bmw_x20_lock.sub | 433920000 | BMW FZV | x12 | 6 distinct | fnv=3D3237F17298C171
-bmw/more/bmw_x20_trunk.sub | 433920000 | BMW FZV | x26 | 14 distinct | fnv=04231D2FFF60DB6D
-bmw/more/mini.sub | 434190000 | BMW/Mini V3 | x124 | 32 distinct | fnv=514EB88F41E72E24
-bmw/more/mini_k1_20lock.sub | 434190000 | BMW/Mini V3 | x234 | 42 distinct | fnv=3118921C7CF3C39B
-bmw/more/mini_k1_20trunk.sub | 434190000 | BMW/Mini V3 | x182 | 47 distinct | fnv=4BEDF37C86525E4D
-bmw/more/mini_k1_20unlock.sub | 434190000 | BMW/Mini V3 | x174 | 36 distinct | fnv=BBA3736574C30C78
-bmw/more/mini_k2_20trunk.sub | 434190000 | BMW/Mini V3 | x166 | 44 distinct | fnv=7EE6F3A05BE13204
-bmw/more/mini_k2_20unlock.sub | 434190000 | BMW/Mini V3 | x166 | 42 distinct | fnv=B3E1EC7E41C78ED5
+bmw/more/bmw_x20_lock.sub | 433920000 | BMW FZV | x12 | 6 distinct | fnv=69DDA1389A736CED
+bmw/more/bmw_x20_trunk.sub | 433920000 | BMW FZV | x26 | 14 distinct | fnv=6E8748A174F83541
+bmw/more/mini.sub | 434190000 | BMW/Mini V3 | x124 | 32 distinct | fnv=B52FAC8A2E89AD43
+bmw/more/mini_k1_20lock.sub | 434190000 | BMW/Mini V3 | x234 | 42 distinct | fnv=5007A7794B6B48A6
+bmw/more/mini_k1_20trunk.sub | 434190000 | BMW/Mini V3 | x182 | 47 distinct | fnv=B41DE19D2320165D
+bmw/more/mini_k1_20unlock.sub | 434190000 | BMW/Mini V3 | x174 | 36 distinct | fnv=5293109C1BE52F52
+bmw/more/mini_k2_20trunk.sub | 434190000 | BMW/Mini V3 | x166 | 44 distinct | fnv=2A36E8F0EF222579
+bmw/more/mini_k2_20unlock.sub | 434190000 | BMW/Mini V3 | x166 | 42 distinct | fnv=017ACF31CBC230F2
 bmw/more/mini_k2_20unlock.sub | 434190000 | PSA | x1 | 1 distinct | fnv=C09AA529C1265580
 fiat/more/2012_2021_maserati_levante_lock_possibly_damaged.sub | 433920000 | (none)
 fiat/more/2012_2021_maserati_levante_trunk_possibly_damaged.sub | 433920000 | (none)
@@ -142,7 +142,7 @@ gates/more/holtek_raw.sub | 433920000 | Holtek | x4 | 3 distinct | fnv=CF4031660
 gates/more/honeywell_wdb.sub | 433920000 | key | Honeywell | data=EDB70200001/48 sn=EDB7 btn=- cnt=- crc=1 tx=1
 gates/more/honeywell_wdb_raw.sub | 433920000 | Honeywell | x49 | 1 distinct | fnv=AFAF21954F509AEA
 gates/more/hormann_hsm_raw.sub | 433920000 | Hormann HSM | x14 | 1 distinct | fnv=636A67A1279CF5FD
-gates/more/ido_117_111_raw.sub | 433920000 | iDo 117/111 | x10 | 10 distinct | fnv=B184BB4AC9BCAF75
+gates/more/ido_117_111_raw.sub | 433920000 | iDo 117/111 | x10 | 10 distinct | fnv=46C9069B5DCF6955
 gates/more/intertechno_v3.sub | 433920000 | key | Intertechno_V3 | data=3F86C59F/32 sn=FE1B16 btn=1 cnt=0 crc=0 tx=1
 gates/more/intertechno_v3_raw.sub | 433920000 | Intertechno_V3 | x12 | 1 distinct | fnv=301A7E999333894D
 gates/more/jcm1g_norton.sub | 433920000 | key | KeeLoq (Unknown) | data=4F3286D85A30C484/64 sn=1230C5A btn=2 cnt=- crc=0 tx=0
@@ -298,11 +298,11 @@ honda/more/short.sub | 433920000 | Honda V1 | x39 | 12 distinct | fnv=C854B7C440
 isuzu/more/2011_isuzu_gm.sub | 433920000 | key | KeeLoq (ZX-730-750-1055) | data=9F3E3582D3D50802/64 sn=10ABCB btn=4 cnt=2FF8 crc=1 tx=1
 isuzu/more/2011_isuzu_gm_1.sub | 433920000 | key | KeeLoq (ZX-730-750-1055) | data=E7E7F948D3D50802/64 sn=10ABCB btn=4 cnt=2FED crc=1 tx=1
 kia-hyundai/more/2019_2022_kia_soul_433_92_fm.sub | 433920000 | (none)
-kia-hyundai/more/2019_2022_kia_sportage_ql_433_92_fm.sub | 433920000 | Kia Mobis | x16 | 9 distinct | fnv=DBB4BF6C26329B38
+kia-hyundai/more/2019_2022_kia_sportage_ql_433_92_fm.sub | 433920000 | Kia Mobis | x16 | 9 distinct | fnv=EBE73C792524CC7C
 kia-hyundai/more/2020_2022_kia_sorento_433_92_fm.sub | 433920000 | (none)
 kia-hyundai/more/2022_2026_kia_ev6_433_92mhz_fm476.sub | 433920000 | Kia Denso | x10 | 10 distinct | fnv=A8E5ADEEE0E3AE5F
 kia-hyundai/more/2023_kia_soul_433_92_fm.sub | 433920000 | (none)
-kia-hyundai/more/forte_315mhz_fm.sub | 315000000 | Kia Forte | x20 | 10 distinct | fnv=6ADE5388EEAE2C85
+kia-hyundai/more/forte_315mhz_fm.sub | 315000000 | Kia Forte | x20 | 10 distinct | fnv=A9BB9B1A3D42E301
 kia-hyundai/more/hyu_v0_great_konserva_4.sub | 433920000 | key | Kia V0 | data=F6F4667BD75B2BF/61 sn=67BD75B btn=2 cnt=6F46 crc=1 tx=1
 kia-hyundai/more/hyu_v0_kurwa_door.sub | 433920000 | key | Kia V0 | data=F3145B11554C382/61 sn=B11554C btn=3 cnt=3145 crc=1 tx=1
 kia-hyundai/more/hyu_v0_little_breeky.sub | 433920000 | key | Kia V0 | data=F7CA437BA08C171/61 sn=37BA08C btn=1 cnt=7CA4 crc=1 tx=1
@@ -313,8 +313,8 @@ kia-hyundai/more/kia3_30ts.sub | 315000000 | Kia V3 | x150 | 30 distinct | fnv=4
 kia-hyundai/more/kia4_30ts.sub | 315000000 | Kia V4 | x150 | 30 distinct | fnv=D916FC90495FC878
 kia-hyundai/more/kia_0_orig.sub | 433920000 | Kia V0 | x30 | 15 distinct | fnv=64C71CDFF85A0DF9
 kia-hyundai/more/kia_carnival_433_92_fm.sub | 433920000 | (none)
-kia-hyundai/more/kia_k7_433_92_fm.sub | 433920000 | Kia Mobis | x12 | 7 distinct | fnv=6A6C51D708973F9C
-kia-hyundai/more/kia_niro_late_model_433_92_fm.sub | 433920000 | Kia Mobis | x12 | 9 distinct | fnv=44F03AFE1388BA6E
+kia-hyundai/more/kia_k7_433_92_fm.sub | 433920000 | Kia Mobis | x12 | 7 distinct | fnv=30F78FD171E24000
+kia-hyundai/more/kia_niro_late_model_433_92_fm.sub | 433920000 | Kia Mobis | x12 | 9 distinct | fnv=41F3039E7E4B79C6
 kia-hyundai/more/kia_seed_raw.sub | 433920000 | Kia V0 | x12 | 4 distinct | fnv=2FE2C0D3D7B05622
 kia-hyundai/more/kia_v1_great_kot.sub | 315000000 | key | Kia V1 | data=B444706E026F0C/57 sn=B444706E btn=2 cnt=6F crc=1 tx=1
 kia-hyundai/more/kia_v3_b.sub | 315000000 | Kia V3 | x45 | 9 distinct | fnv=D230CBC1CBAFDCB0
@@ -393,7 +393,7 @@ misc/more/test_random_raw.sub | 433920000 | CAME | x6 | 1 distinct | fnv=068C146
 misc/more/test_random_raw.sub | 433920000 | KeeLoq (AN-Motors) | x5 | 1 distinct | fnv=3D4B7E727FC94EA9
 misc/more/test_random_raw.sub | 433920000 | GateTX | x20 | 2 distinct | fnv=A107A86468BFFEC1
 misc/more/test_random_raw.sub | 433920000 | Faac SLH | x1 | 1 distinct | fnv=BB10C67D73C48E9F
-misc/more/test_random_raw.sub | 433920000 | iDo 117/111 | x2 | 2 distinct | fnv=65377D68D628C284
+misc/more/test_random_raw.sub | 433920000 | iDo 117/111 | x2 | 2 distinct | fnv=05578BA366770230
 misc/more/test_random_raw.sub | 433920000 | Linear | x36 | 1 distinct | fnv=21C5EC377C51BB65
 misc/more/test_random_raw.sub | 433920000 | MegaCode | x9 | 1 distinct | fnv=8F10D9EC5F3E62E6
 misc/more/test_random_raw.sub | 433920000 | Security+ 1.0 | x2 | 2 distinct | fnv=1CA49640649E55A5

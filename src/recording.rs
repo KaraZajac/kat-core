@@ -86,7 +86,7 @@ pub struct Frame {
     pub signal: DecodedSignal,
     /// The button's name, where one is known.
     pub button: Option<&'static str>,
-    /// Whether the frame's check holds; None: the protocol has none.
+    /// Whether the frame's check holds; None: the protocol has none, or this frame came without it.
     pub check: Option<bool>,
     /// Its pulses in [`Recording::pulses`] (empty for a key file).
     pub pulses: Range<usize>,
@@ -611,9 +611,19 @@ impl Recording {
         (0..self.presses.len()).min_by_key(|&i| away(&self.presses[i]))
     }
 
-    /// The first frame of press `i`.
+    /// The place in [`Recording::frames`] of the copy that stands for press `i`: the first one whose check
+    /// holds, else the first that has none, and one that failed only when they all did.
+    pub fn press_copy(&self, i: usize) -> Option<usize> {
+        self.presses.get(i)?.frames.iter().copied().min_by_key(|&f| match self.frames[f].check {
+            Some(true) => 0,
+            None => 1,
+            Some(false) => 2,
+        })
+    }
+
+    /// The frame of press `i`: that of its [`Recording::press_copy`].
     pub fn press_frame(&self, i: usize) -> Option<&Frame> {
-        self.frames.get(*self.presses.get(i)?.frames.first()?)
+        self.frames.get(self.press_copy(i)?)
     }
 
     /// The remotes heard, in the order they were first heard.
@@ -714,10 +724,9 @@ impl Recording {
                 end_us = self.starts[end - 1] + u64::from(p.duration_us.min(timing.te_long));
             }
         }
-        let has_check = protocols::has_checksum_for(&protocol, signal.data_count_bit, signal.extra);
         let frame = Frame {
             button: protocols::frame_button_name(&protocol, &signal),
-            check: has_check.then_some(signal.crc_valid),
+            check: protocols::check_of(&protocol, &signal),
             start_us: self.starts[at.start],
             end_us,
             pulses: at,
@@ -972,6 +981,33 @@ mod tests {
         assert!(r.bursts.iter().any(|b| b.frame.is_none()), "damaged copies are listed as not read");
         assert_eq!(r.press_near(0), Some(0));
         assert_eq!(r.press_near(r.length_us()), Some(9));
+    }
+
+    /// A press is shown by a copy that came in whole, wherever it stands among the damaged ones.
+    #[test]
+    fn a_press_is_shown_by_a_copy_whose_check_holds() {
+        let shown = |checks: &[Option<bool>]| {
+            let mut r = Recording::for_tests(&[-50_000, 400]);
+            let frame = |check| Frame {
+                protocol: "BMW/Mini V3".into(),
+                signal: DecodedSignal::new(0, 64),
+                button: None,
+                check,
+                pulses: 0..0,
+                start_us: 0,
+                end_us: 0,
+            };
+            r.frames = checks.iter().copied().map(frame).collect();
+            r.presses = vec![Press { frames: (0..checks.len()).collect(), start_us: 0, end_us: 0 }];
+            assert_eq!(r.press_frame(0).map(|f| f.check), r.press_copy(0).map(|i| checks[i]));
+            r.press_copy(0)
+        };
+        let (holds, none, fails) = (Some(true), None, Some(false));
+        assert_eq!(shown(&[holds, holds]), Some(0));
+        assert_eq!(shown(&[fails, none, holds, holds]), Some(2));
+        assert_eq!(shown(&[fails, none, none]), Some(1));
+        assert_eq!(shown(&[fails, fails]), Some(0));
+        assert_eq!(Recording::for_tests(&[-50_000, 400]).press_copy(0), None);
     }
 
     fn sub_file(name: &str, raw: &[i64]) -> Recording {

@@ -15,22 +15,27 @@
 //! over the half-bit stream (as Nissan V0): two differing samples make a bit (0,1 → 1; 1,0 → 0) and
 //! advance two, two equal samples slip by one.
 //!
-//! **Frame** (64 bits, MSB first): `30 | e1 e2 e3 e4 e5 | id | e7`.
+//! **Frame** (64 bits, MSB first): `30 | e1 e2 e3 e4 e5 | id | check`.
 //! - Byte 0 is the constant sync **0x30**.
 //! - Byte 6 (`id`) is a **per-car cleartext byte** — `0x40` on the `40_*` car, `0x25` on the other —
 //!   constant across every press and button of a car, so it identifies the fob/car.
-//! - Bytes 1..6 and byte 7 are a **48-bit encrypted rolling code**: full-entropy, changing every
-//!   press, with no cleartext counter and no checksum recoverable from the air (CRC-8 sweeps over
-//!   every span/polynomial and both bit orders found nothing). KAT is replay-only here.
+//! - Bytes 1..5 are a **40-bit encrypted rolling code**: full-entropy, changing every press, with no
+//!   cleartext counter. KAT is replay-only here.
+//! - Byte 7 is a **check**: the sum of the seven bytes before it, plus 6. It holds in all 168 frames
+//!   of the five recordings (85 different ones, both cars). In 4 of them the byte is sent with every bit
+//!   turned over: all in one recording, and each of those signals was read once, where every other one
+//!   was read two or three times. What it says is not known. (CRC-8 sweeps had found nothing, and byte
+//!   7 was taken for a part of the rolling code.)
 //!
 //! **Gate (repeat-confirmation).** A fob sends each frame ~4 times (copies separated by the ~2470 µs
 //! gap). The decoder reports a frame only once it has seen the **same 64-bit frame twice**, which
 //! makes a false positive need an identical 64-bit frame in two separate bursts (≈2⁻⁶⁴ for noise) —
 //! far stronger than Nissan V0's single-shot 12-bit lock. An unconfirmed frame (seen once) is
-//! dropped, and further copies of a reported frame are de-duplicated until [`reset`].
+//! dropped, and further copies of a reported frame are de-duplicated until [`reset`]. The check is
+//! not part of the gate: a frame that came twice and fails it is reported as failed.
 //!
 //! **DecodedSignal**: `data` = the 64-bit frame, `data_count_bit` = 64, `serial` = the `id` byte,
-//! `button` / `counter` = None (encrypted), `crc_valid` = false. Decode-only.
+//! `button` / `counter` = None (encrypted), `crc_valid` = the check in byte 7. Decode-only.
 
 use super::{DecodedSignal, ProtocolDecoder, ProtocolTiming};
 use crate::radio::demodulator::LevelDuration;
@@ -120,13 +125,20 @@ impl BmwFzvDecoder {
     }
 }
 
-/// A decode of the 64-bit frame: `serial` = the per-car `id` byte (byte 6); the rest is encrypted.
+/// Whether byte 7 is the sum of the seven bytes before it plus 6, or that with every bit turned over.
+fn check_holds(data: u64) -> bool {
+    let b = data.to_be_bytes();
+    let sum = b[..7].iter().fold(6u8, |sum, v| sum.wrapping_add(*v));
+    b[7] == sum || b[7] == !sum
+}
+
+/// A decode of the 64-bit frame: `serial` = the per-car `id` byte (byte 6); bytes 1..5 are encrypted.
 fn signal(data: u64) -> DecodedSignal {
     DecodedSignal {
         serial: Some(((data >> 8) & 0xFF) as u32),
         button: None,
         counter: None,
-        crc_valid: false,
+        crc_valid: check_holds(data),
         data,
         data_count_bit: DATA_BITS,
         encoder_capable: false,
@@ -230,9 +242,24 @@ mod tests {
         assert_eq!(r[0].data, REAL);
         assert_eq!(r[0].data_count_bit, 64);
         assert_eq!(r[0].serial, Some(0x40), "the per-car id byte");
-        assert!(!r[0].crc_valid);
+        assert!(r[0].crc_valid);
         assert!(r[0].button.is_none() && r[0].counter.is_none());
         dump_sub("bmw_fzv_ok", 433_920_000, PRESET, &burst(REAL, 4));
+    }
+
+    /// Real frames of both cars hold, also those whose check is sent turned over; one wrong bit
+    /// anywhere behind the sync byte does not.
+    #[test]
+    fn the_check() {
+        let turned = [0x30E9_8747_50AE_25EF, 0x3067_7293_CDB0_25BB, 0x30B9_C0DC_FBA9_25AB, 0x30FC_66CB_BE42_2577];
+        let plain = [REAL, 0x3099_5657_3180_406D, 0x308F_BE4A_8312_2587, 0x3053_FD45_C617_25CD, 0x305A_55E1_4561_2591];
+        for frame in turned.into_iter().chain(plain) {
+            assert!(run(&burst(frame, 2))[0].crc_valid, "{frame:016X}");
+            for bit in 0..56 {
+                let damaged = run(&burst(frame ^ 1 << bit, 2));
+                assert!(damaged.len() == 1 && !damaged[0].crc_valid, "{frame:016X}, bit {bit}: reported as failed");
+            }
+        }
     }
 
     #[test]

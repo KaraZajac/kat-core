@@ -25,15 +25,18 @@
 //! |---|---|---|
 //! | 0..27 | Counter | up by one with every press on all three fobs (1 to 14 seen; the upper bits were always 0, so the width is a reading, not a finding) |
 //! | 28..31 | Button | 1 or 2 seen (two of the recordings switch after five presses); which is which is not known |
-//! | 32..71 | Code | changes with every press; a few of its first bits stay per fob. No fob ID in the clear, no checksum found (CRC-8 of every polynomial over the obvious spans, sum, XOR) |
+//! | 32..63 | Code | changes with every press; a few of its first bits stay per fob. No fob ID in the clear |
+//! | 64..71 | Check | the XOR of the eight bytes before it and `C2`, the last byte of the word: from there on all bytes come to 0. It holds in all 40 frames of the three recordings (25 different ones) |
 //!
-//! **Gate** (there is no checksum): at least 6 one bits, the 16-bit word, 72 bits without one
+//! **Gate** (the check is not part of it: a frame that fails it is reported as failed): at least
+//! 6 one bits, the 16-bit word, 72 bits without one
 //! Manchester violation, and the burst ending with the frame: at most 8 half bits behind it (an FM
 //! receiver's noise sets in as the carrier drops, and a few of its pulses pass for half bits).
 //! Either polarity of the two tones is read.
 //!
 //! **Fields**: `data` = frame bits 8..71, `extra` = frame bits 0..7, `data_count_bit` = 72,
-//! `counter` = the counter's low 16 bits, `button` = the button nibble, no serial.
+//! `counter` = the counter's low 16 bits, `button` = the button nibble, no serial, `crc_valid` = the
+//! check.
 
 use super::burst::{self, BurstReader};
 use super::info::prelude::*;
@@ -80,13 +83,18 @@ impl Default for KiaMobisDecoder {
     }
 }
 
+/// Whether the word's last byte and the nine bytes of the frame come to 0 when XORed.
+fn check_holds(frame: &[bool]) -> bool {
+    frame.chunks(8).fold(WORD as u8, |x, byte| x ^ burst::number(byte) as u8) == 0
+}
+
 fn signal(frame: &[bool]) -> DecodedSignal {
     let counter = burst::number(&frame[..28]);
     DecodedSignal {
         serial: None,
         button: Some(burst::number(&frame[28..32]) as u8),
         counter: Some(counter as u16),
-        crc_valid: false,
+        crc_valid: check_holds(frame),
         data: burst::number(&frame[8..]),
         data_count_bit: DATA_BITS,
         encoder_capable: false,
@@ -178,7 +186,7 @@ mod tests {
         let d = &got[0];
         assert_eq!((d.counter, d.button, d.serial), (Some(2), Some(1), None));
         assert_eq!((d.data, d.extra, d.data_count_bit), (0x0000_2135_DA9B_0A9D, Some(0), 72));
-        assert!(!d.encoder_capable && !d.crc_valid);
+        assert!(!d.encoder_capable && d.crc_valid);
         let flipped: Vec<LevelDuration> = wire.iter().map(|p| LevelDuration::new(!p.level, p.duration_us)).collect();
         let got = feed_all(&mut KiaMobisDecoder::new(), &flipped);
         assert_eq!(got.len(), 1);
@@ -188,6 +196,23 @@ mod tests {
         even[8] = 0x9C;
         let got = feed_all(&mut KiaMobisDecoder::new(), &burst::wire(&bits_of(16, even), TE, 100_000));
         assert_eq!(got[0].data & 0xFF, 0x9C);
+    }
+
+    /// A frame of each of the three fobs holds; with one wrong bit it is reported as failed.
+    #[test]
+    fn the_check() {
+        let k7 = [0x00, 0x00, 0x00, 0x21, 0xAE, 0x94, 0x92, 0x88, 0xC3];
+        let sportage = [0x00, 0x00, 0x00, 0xE2, 0x45, 0x61, 0x8F, 0xF1, 0x7A];
+        let read = |frame| feed_all(&mut KiaMobisDecoder::new(), &burst::wire(&bits_of(16, frame), TE, 100_000));
+        for frame in [NIRO, k7, sportage] {
+            assert!(read(frame)[0].crc_valid, "{frame:02X?}");
+            for bit in 0..72 {
+                let mut damaged = frame;
+                damaged[bit / 8] ^= 0x80 >> (bit % 8);
+                let got = read(damaged);
+                assert!(got.len() == 1 && !got[0].crc_valid, "{frame:02X?}, bit {bit}");
+            }
+        }
     }
 
     #[test]

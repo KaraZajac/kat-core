@@ -3,6 +3,29 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.5.0] - 2026-12-23
+
+### Added
+
+- **BMW FZV, Kia Mobis, Kia Forte and iDo 117/111: the frame's check is checked.** KAT listed all four as protocols
+  without one. BMW FZV ends in a sum, the other three carry an XOR. Every frame of the library holds: 168 of two cars,
+  40 of three fobs, 20 of one fob and 12 of two remotes. A frame that fails is still reported, as failed.
+- `protocols::check_of`: whether the check of a frame holds, fails, or is not there. `protocols::has_checksum` is public.
+- `recording`: `Recording::press_copy`, the place of the frame that stands for a press.
+
+### Changed
+
+- **BMW/Mini V3: whether its check holds is shown.** The decoder has checked the byte since it was written, but the protocol
+  stood in the list of those without a check. A frame that ended before the byte, and a key file, have none; a wrong
+  byte is kept in `extra`. In the library 1,074 of 1,107 frames hold. The others are damaged or cut-short copies, each
+  beside a right one of the same press.
+- `Recording::press_frame`: a press is shown by the first copy whose check holds, no longer by the first copy.
+
+### Fixed
+
+- BMW/Mini V3: the copy after one that ended in the pause between them is read. The registry's reset made the decoder
+  forget that pause, so of a press received without noise in the pauses only every second copy was read.
+
 ## [1.4.1] - 2026-12-23
 
 ### Fixed

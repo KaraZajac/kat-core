@@ -15,7 +15,11 @@
 //! Fields (`subghz_protocol_ido_check_remote_controller`): the frame is read bit-reversed
 //! (`reverse_key(data, bits)`); its low 24 bits are the fixed part (serial = low 20 bits, button =
 //! the next 4) and the following 24 bits the hopping code, shown by the C as "Hop". KAT reports
-//! serial and button; the hop stays in `data`. No checksum.
+//! serial and button; the hop stays in `data`.
+//!
+//! **Check** (KAT's own finding; the C has none): the six bytes of a frame come to `0x55` when XORed,
+//! so one of the three bytes of the "Hop" is no code. It holds in all 12 frames recorded, 10 of one
+//! remote and 2 of another. A frame that fails it, or is longer than 48 bits, is reported as failed.
 
 use super::g2_common::{decoded, key_data, key_file, near, reverse_key, BitReg};
 use super::{DecodedSignal, FlipperKey, ProtocolDecoder, ProtocolTiming};
@@ -60,11 +64,17 @@ pub struct IdoDecoder {
     reg: BitReg,
 }
 
+/// Whether the six bytes of a frame come to 0x55 when XORed.
+fn check_holds(data: u64, bits: usize) -> bool {
+    bits == MIN_COUNT_BIT && data.to_be_bytes()[2..].iter().fold(0, |x, b| x ^ b) == 0x55
+}
+
 fn frame(data: u64, bits: usize) -> DecodedSignal {
     let fix = reverse_key(data, bits) & 0xFF_FFFF;
     let mut d = decoded(data, bits);
     d.serial = Some((fix & 0xF_FFFF) as u32);
     d.button = Some(((fix >> 20) & 0xF) as u8);
+    d.crc_valid = check_holds(data, bits);
     d
 }
 
@@ -224,6 +234,19 @@ mod tests {
         let mut bad = frame_wire(key, 48);
         bad[5].duration_us = 900;
         assert!(feed_all(&mut IdoDecoder::new(), &bad).is_empty());
+    }
+
+    /// Frames of both remotes recorded hold; one wrong bit, or two bits too many, do not.
+    #[test]
+    fn the_check() {
+        let read = |key, bits| feed_all(&mut IdoDecoder::new(), &frame_wire(key, bits)).remove(0);
+        for key in [0x574A_0CBB_BF40, 0x574A_0C73_0532, 0x142F_087B_5B46, 0x142F_0851_F9CE] {
+            assert!(read(key, 48).crc_valid, "{key:012X}");
+            for bit in 0..48 {
+                assert!(!read(key ^ 1 << bit, 48).crc_valid, "{key:012X}, bit {bit}");
+            }
+            assert!(!read(key, 50).crc_valid, "{key:012X} behind two more bits");
+        }
     }
 
     #[test]

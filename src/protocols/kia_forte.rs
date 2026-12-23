@@ -16,10 +16,12 @@
 //! | 0 | `01` | in every frame |
 //! | 1 | Button | `01` in the first five presses, `02` in the last five |
 //! | 2..4 | Fob | `99 0E CD` in every press of the one fob (an ID, or part of the protocol: one fob cannot tell) |
-//! | 5..9 | Code | changes with every press |
-//! | 10 | | high nibble changes, low nibble `D` in every press |
+//! | 5..8 | Code | changes with every press |
+//! | 9 | Check | the XOR of bytes 1..8. It holds in all 20 frames of the recording (10 different ones) |
+//! | 10 | | high nibble changes, low nibble `D` in every press; the check does not cover it, and no CRC-4, sum or XOR of the rest gives it |
 //!
-//! **Gate** (no checksum is known, and there is no sync word): a burst that begins with zero bits,
+//! **Gate** (there is no sync word; the check is not part of it, a frame that fails it is reported as
+//! failed): a burst that begins with zero bits,
 //! at least the seven of byte 0, has its first one bit as the last bit of byte 0 and ends with the
 //! 88th bit (at most 8 half bits behind it, an FM receiver's noise), without one Manchester
 //! violation; and the same frame in the burst before it, less than 300 ms earlier. So the first
@@ -28,7 +30,7 @@
 //! polarity of the two tones is read: the one in which the burst begins with zeros.
 //!
 //! **Fields**: `button` = byte 1, `serial` = bytes 2..4, `data` = bytes 3..10, `extra` = bytes
-//! 0..2, `data_count_bit` = 88, no counter.
+//! 0..2, `data_count_bit` = 88, no counter, `crc_valid` = the check.
 
 use super::burst::{self, BurstReader};
 use super::info::prelude::*;
@@ -86,12 +88,17 @@ impl Default for KiaForteDecoder {
     }
 }
 
+/// Whether byte 9 is the XOR of bytes 1..8.
+fn check_holds(frame: &[bool]) -> bool {
+    frame[8..80].chunks(8).fold(0, |x, byte| x ^ burst::number(byte)) == 0
+}
+
 fn signal(frame: &[bool]) -> DecodedSignal {
     DecodedSignal {
         serial: Some(burst::number(&frame[16..40]) as u32),
         button: Some(burst::number(&frame[8..16]) as u8),
         counter: None,
-        crc_valid: false,
+        crc_valid: check_holds(frame),
         data: burst::number(&frame[24..]),
         data_count_bit: FRAME_BITS,
         encoder_capable: false,
@@ -192,13 +199,30 @@ mod tests {
         let d = &got[0];
         assert_eq!((d.button, d.serial, d.counter), (Some(1), Some(0x99_0ECD), None));
         assert_eq!((d.extra, d.data, d.data_count_bit), (Some(0x01_0199), 0x0ECD_69B5_E46B_08AD, 88));
-        assert!(got.iter().all(|x| x == d));
+        assert!(d.crc_valid && got.iter().all(|x| x == d));
         // the second button, and no lead in front of the first copy
         let mut second = FIRST;
         second[1] = 0x02;
         let got = feed_all(&mut KiaForteDecoder::new(), &press(0, second, 2));
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].button, Some(2));
+    }
+
+    /// Frames of both buttons hold; one wrong bit in bytes 1 to 9 is reported as failed, and one in the
+    /// last byte, which the check does not cover, goes unnoticed.
+    #[test]
+    fn the_check() {
+        let second = [0x01, 0x02, 0x99, 0x0E, 0xCD, 0x97, 0xA0, 0x8B, 0x8C, 0x68, 0x9D];
+        let read = |bytes| feed_all(&mut KiaForteDecoder::new(), &press(40, bytes, 2));
+        for bytes in [FIRST, second] {
+            assert!(read(bytes)[0].crc_valid, "{bytes:02X?}");
+            for bit in 8..88 {
+                let mut damaged = bytes;
+                damaged[bit / 8] ^= 0x80 >> (bit % 8);
+                let got = read(damaged);
+                assert_eq!((got.len(), got[0].crc_valid), (1, bit >= 80), "{bytes:02X?}, bit {bit}");
+            }
+        }
     }
 
     #[test]

@@ -317,7 +317,7 @@ pub use tx_copies::{repeated, transmission, transmission_native};
 pub(crate) use tx_copies::base_te;
 pub use fiat_v1::saved_key_any_epoch as fiat_v1_saved_key_any_epoch;
 pub use stream_locator::{LocatedFrame, StreamLocator};
-pub use info::{has_checksum_for, lookup as protocol_info, ProtocolInfo};
+pub use info::{check_of, has_checksum, has_checksum_for, lookup as protocol_info, ProtocolInfo};
 /// PSA TEA key recovery for the signal menu's "Recover key" action (ProtoPirate's brute force,
 /// which the references also run on demand rather than while decoding).
 pub use psa::{
@@ -2752,6 +2752,9 @@ mod tests {
                     let mut per: std::collections::HashMap<&str, (usize, std::collections::HashSet<String>, u64)> =
                         Default::default();
                     for (name, d) in &decodes {
+                        // As in `no_checksum_protocols_never_report_a_valid_crc`: these recordings show what the
+                        // smaller set does not (BMW/Mini V3 checked its frames and was listed without a check).
+                        assert!(!d.crc_valid || info::has_checksum(name), "{rel}: {name} is listed without a checksum but reported a valid one");
                         let fields = golden_fields(d);
                         let entry = per.entry(name.as_str()).or_insert_with(|| {
                             order.push(name.as_str());

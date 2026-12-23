@@ -333,7 +333,7 @@ pub(super) const NO_CHECKSUM: &[&str] = &[
     // Home / key-finder remotes without a check (Magellan has a CRC-8, X10 complement bytes).
     "Legrand", "Doorbell32", "Intertechno_V3", "KeyFinder", "Feron", "KeyFinder2", "Treadmill37", "Nord ICE",
     // Rolling codes the references decode without a check.
-    "CAME Atomo", "Cardin S508", "Ditec GOL4", "Hay21", "iDo 117/111", "Phoenix_V2", "Prastel",
+    "CAME Atomo", "Cardin S508", "Ditec GOL4", "Hay21", "Phoenix_V2", "Prastel",
     "Security+ 1.0", "BelKorn",
     // Car protocols whose frames carry no checksum: structural gates decide emission.
     // (Hyundai, unregistered, verifies nothing either: list it here when it is registered.)
@@ -342,14 +342,13 @@ pub(super) const NO_CHECKSUM: &[&str] = &[
     "MARELLI",
     // FoxFW decoders whose C has no integrity check (structural gates, button whitelists, framing bytes).
     "Honda V10", "Renault V2", "Opel V0", "LDV V0", "Mitsubishi V1", "Nissan V0",
-    "BMW V2", "BMW/Mini V3", "BMW CAS3", "Toyota (FoxFW)",
+    "BMW V2", "BMW CAS3", "Toyota (FoxFW)",
     // rtl_433 ports whose C has no integrity check.
     "Alps-FWB1U545", "Audiovox-PROOE3B", "CodeAlarm-FRDPC2002", "Opel-Mokka", "Cardin-S466",
     // FoxFW's structural-gate car remotes.
     "VAG Polo", "Chevrolet V0",
     // KAT's own decoders whose frames carry no check (structural gates decide emission).
-    "Kia Mobis", "Kia Denso", "Kia Forte", "GM RFA", "Isuzu Rolling", "Isuzu Static", "PSA 2-Button", "VW-1",
-    "HT680", "BMW FZV",
+    "Kia Denso", "GM RFA", "Isuzu Rolling", "Isuzu Static", "PSA 2-Button", "VW-1", "HT680",
 ];
 
 /// Whether a decode shown as `name`, with `bits` bits and `extra`, had a check at all.
@@ -385,6 +384,9 @@ const PARTIAL_CHECK: &[(&str, Checked)] = &[
     // Fiat V2: the Maserati keys' HiTag2 frame (flag in `extra`) carries an XOR check; the FCA fobs'
     // frames and the C's layouts carry none (fiat_v2.rs).
     ("Fiat V2", |_, _, extra| extra.is_some_and(|e| (e >> super::fiat_v2::HITAG2_FLAG) & 1 == 1)),
+    // BMW/Mini V3: `extra` is a check byte that came and is wrong. A frame cut short before it, and a
+    // key file, have none.
+    ("BMW/Mini V3", |_, _, extra| extra.is_some()),
 ];
 
 /// Whether `name`'s protocol has a checksum (or another check) KAT verifies, so that a frame
@@ -396,12 +398,19 @@ pub fn has_checksum(name: &str) -> bool {
 
 /// [has_checksum] for one decode: shown as `name`, `bits` bits, with `extra` (the capture's
 /// `data_extra`), so that a frame of a decoder that checks only some frames ([PARTIAL_CHECK]) is
-/// reported "not checked" rather than "failed".
+/// reported "not checked" rather than "failed". A frame whose check held had one whatever this says: see
+/// [check_of].
 pub fn has_checksum_for(name: &str, bits: usize, extra: Option<u64>) -> bool {
     has_checksum(name)
         && lookup(name).is_none_or(|i| {
             PARTIAL_CHECK.iter().find(|(d, _)| *d == i.decoder).is_none_or(|(_, f)| f(name, bits, extra))
         })
+}
+
+/// Whether the check of a frame read as `name` holds. None: the protocol has none that KAT knows, or it is
+/// not in this frame.
+pub fn check_of(name: &str, d: &super::DecodedSignal) -> Option<bool> {
+    (d.crc_valid || has_checksum_for(name, d.data_count_bit, d.extra)).then_some(d.crc_valid)
 }
 
 #[cfg(test)]
