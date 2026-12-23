@@ -279,4 +279,19 @@ impl RadioDevice {
             }
         }
     }
+
+    /// [`RadioDevice::transmit`], watched: `watch` tells how far it is and ends it early. A HackRF also switches the carrier
+    /// of a 2-FSK signal off in every low of `rest_us` µs or more. A radio that only receives is an error.
+    #[cfg(feature = "transmit")]
+    pub fn transmit_watched(&mut self, signal: &[LevelDuration], frequency: u32, settings: &tx::TxSettings, rest_us: Option<u32>, watch: &std::sync::Arc<tx::TxWatch>) -> anyhow::Result<()> {
+        match self {
+            #[cfg(feature = "hackrf")]
+            RadioDevice::HackRf(h) => h.transmit_watched(signal, frequency, settings, rest_us, watch),
+            RadioDevice::Flipper(f) => f.transmit_watched(signal, frequency, settings, watch),
+            RadioDevice::RtlSdr(_) | RadioDevice::Soapy(_) => {
+                let _ = rest_us;
+                anyhow::bail!("This radio only receives")
+            }
+        }
+    }
 }

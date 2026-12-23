@@ -17,6 +17,7 @@ use crate::lines::{self, Line};
 use crate::parts;
 use crate::protocols::{self, DecodedSignal, ProtocolRegistry, ProtocolTiming};
 use crate::radio::dsp::IqFormat;
+use crate::radio::preset::RfPreset;
 use crate::radio::iq_file::{parse_name_hints, sidecar_hints, IqFileSpec, MAX_FILE_RATE, MIN_FILE_RATE};
 use crate::radio::pipeline::{Burst as RxBurst, RxPipeline};
 use crate::radio::LevelDuration;
@@ -181,8 +182,9 @@ pub struct Recording {
     pub name: String,
     pub kind: Kind,
     pub frequency: u32,
-    /// The Flipper preset it was recorded with ("AM650", "FM476", …).
+    /// The Flipper preset it was recorded with ("AM650", "FM476", …), and all there is of it.
     pub preset: Option<String>,
+    pub rf_preset: Option<RfPreset>,
     pub modulation: Option<RfModulation>,
     pub pulses: Vec<LevelDuration>,
     /// Where each pulse starts (µs), and, as the last entry, where the recording ends.
@@ -251,6 +253,7 @@ fn open_sub(path: &Path, name: String) -> Result<Recording, String> {
             let mut r = Recording::empty(path, name, Kind::Pulses, sub.frequency);
             r.modulation = sub.preset.as_ref().and_then(|p| p.rf());
             r.preset = sub.preset.as_ref().map(|p| p.label());
+            r.rf_preset = sub.preset.clone();
             r.note = sub.damage.as_ref().map(|d| d.to_string());
             for p in &sub.pairs {
                 r.push(LevelDuration::new(p.level, p.duration_us));
@@ -488,6 +491,29 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize>
 }
 
 impl Recording {
+    /// Pulses (µs, a gap below 0) as a recording that nothing was read in.
+    #[cfg(test)]
+    pub(crate) fn for_tests(pulses: &[i64]) -> Self {
+        let mut r = Self::empty(Path::new("test.sub"), "test.sub".into(), Kind::Pulses, 433_920_000);
+        pulses.iter().for_each(|us| r.push(LevelDuration::new(*us > 0, us.unsigned_abs() as u32)));
+        r
+    }
+
+    /// Pulses that are in no file, read by the decoders as a recording is.
+    pub fn of_pulses(name: &str, pulses: &[LevelDuration], frequency: u32, modulation: Option<RfModulation>) -> Self {
+        load_keys();
+        let mut r = Self::empty(Path::new(""), name.to_string(), Kind::Pulses, frequency);
+        r.modulation = modulation;
+        for p in pulses {
+            r.push(LevelDuration::new(p.level, p.duration_us));
+        }
+        for (protocol, signal, at) in ProtocolRegistry::new().process_signal_stream_rf_located(&r.pulses, frequency, modulation) {
+            r.add_frame(protocol, signal, at);
+        }
+        r.bursts = r.find_bursts();
+        r.finish()
+    }
+
     fn empty(path: &Path, name: String, kind: Kind, frequency: u32) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -495,6 +521,7 @@ impl Recording {
             kind,
             frequency,
             preset: None,
+            rf_preset: None,
             modulation: None,
             pulses: Vec::new(),
             starts: vec![0],

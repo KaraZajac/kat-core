@@ -184,7 +184,7 @@ enum Request {
     Receive { frequency: u32, done: Sender<Result<()>> },
     Stop { done: Sender<()> },
     #[cfg(feature = "transmit")]
-    Transmit { file: String, air_us: u64, done: Sender<Result<()>> },
+    Transmit { file: String, air_us: u64, watch: Arc<super::tx::TxWatch>, done: Sender<Result<()>> },
     /// What the firmware and the radios offer ([Console::probe], the external check included).
     Probe { done: Sender<Result<FlipperProbe>> },
     /// Ask for another radio ([Console::use_radio]).
@@ -328,7 +328,7 @@ fn run_worker(mut console: Console, requests: Receiver<Request>, mut setup: Work
                 }
             }
             #[cfg(feature = "transmit")]
-            Request::Transmit { file, air_us, done } => {
+            Request::Transmit { file, air_us, watch, done } => {
                 let resume = rx.take().map(|r| {
                     let f = r.frequency;
                     let _ = r.stop(&mut console);
@@ -337,7 +337,7 @@ fn run_worker(mut console: Console, requests: Receiver<Request>, mut setup: Work
                 let result = if console.broken {
                     Err(anyhow!("the Flipper's console is closed"))
                 } else {
-                    console.transmit(&file, air_us)
+                    console.transmit_watched(&file, air_us, &watch)
                 };
                 if let Some(f) = resume {
                     if !console.broken {
@@ -765,6 +765,12 @@ impl FlipperController {
     /// Transmit `signal` on the Flipper (see the module docs); its refusal as the error.
     #[cfg(feature = "transmit")]
     pub fn transmit(&mut self, signal: &[LevelDuration], frequency: u32, settings: &TxSettings) -> Result<()> {
+        self.transmit_watched(signal, frequency, settings, &Default::default())
+    }
+
+    /// [`FlipperController::transmit`], with `watch` to see how far it is and to end it.
+    #[cfg(feature = "transmit")]
+    pub fn transmit_watched(&mut self, signal: &[LevelDuration], frequency: u32, settings: &TxSettings, watch: &Arc<super::tx::TxWatch>) -> Result<()> {
         let air_us = super::tx::check_tx_air_time(signal)?;
         self.connect()?;
         let file = tx_sub_text(signal, frequency, settings.modulation);
@@ -779,7 +785,7 @@ impl FlipperController {
         // and the Flipper then sent it.
         let writes = (file.len() / 512 + 1) as u64;
         let timeout = Duration::from_micros(air_us) + Duration::from_secs(60) + Duration::from_millis(250 * writes);
-        self.ask(|done| Request::Transmit { file, air_us, done }, timeout)?
+        self.ask(|done| Request::Transmit { file, air_us, watch: watch.clone(), done }, timeout)?
     }
 
     /// What the Flipper's firmware and radios offer (connecting first), the external module
@@ -1484,9 +1490,26 @@ mod tests {
                         if self.refuse_tx {
                             b"Transmission on this frequency is restricted in your settings/region\r\n".to_vec()
                         } else {
-                            let mut log = self.log.lock().unwrap();
-                            let file = String::from_utf8_lossy(log.files.get(*path).map_or(&[][..], |f| f)).to_string();
-                            log.transmitted.push(file);
+                            let file = {
+                                let mut log = self.log.lock().unwrap();
+                                let file = String::from_utf8_lossy(log.files.get(*path).map_or(&[][..], |f| f)).to_string();
+                                log.transmitted.push(file.clone());
+                                file
+                            };
+                            // It plays the file in its own time, until Ctrl+C.
+                            let data = file.lines().filter_map(|l| l.strip_prefix("RAW_Data:"));
+                            let air_us: u64 = data.flat_map(str::split_whitespace).filter_map(|v| v.parse::<i64>().ok()).map(i64::unsigned_abs).sum();
+                            let end = Instant::now() + Duration::from_micros(air_us);
+                            while Instant::now() < end {
+                                match self.read_byte() {
+                                    None => return false,
+                                    Some(Some(0x03)) => {
+                                        self.log.lock().unwrap().commands.push("Ctrl+C".into());
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             format!("Listening at \x1b[0;33m{path}\x1b[0m. Frequency=433920000, Protocol=RAW\r\n\r\nPress CTRL+C to stop\r\n\r\n..").into_bytes()
                         }
                     }
@@ -1556,6 +1579,40 @@ mod tests {
         let mut flipper = FlipperController::start(Console::with_port(Box::new(port)).unwrap(), tx, None, true).unwrap();
         let err = flipper.transmit(&signal, 433_920_000, &settings).unwrap_err().to_string();
         assert!(err.contains("restricted"), "{err}");
+    }
+
+    /// A transmission tells how far it is and can be ended; one that is ended before it began is not sent.
+    #[cfg(unix)]
+    #[test]
+    fn a_transmission_can_be_ended() {
+        let (port, log, _fake) = fake::start(Vec::new(), false, false);
+        let (tx, _events) = mpsc::channel();
+        let mut flipper = FlipperController::start(Console::with_port(Box::new(port)).unwrap(), tx, None, true).unwrap();
+        let settings = TxSettings { modulation: TxModulation::Ook, vga_gain: 47, amp: true };
+        // Twenty seconds of it.
+        let signal: Vec<LevelDuration> = (0..20_000).map(|i| LevelDuration::new(i % 2 == 0, 1_000)).collect();
+        let watch = Arc::new(crate::tx::TxWatch::default());
+        let theirs = watch.clone();
+        let stopper = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(20);
+            while theirs.share() < 0.01 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let share = theirs.share();
+            theirs.stop();
+            share
+        });
+        let began = Instant::now();
+        flipper.transmit_watched(&signal, 433_920_000, &settings, &watch).unwrap();
+        let share = stopper.join().unwrap();
+        assert!((0.01..0.5).contains(&share) && began.elapsed() < Duration::from_secs(15), "{share} {:?}", began.elapsed());
+        let sent = |log: &fake::Log| (log.transmitted.len(), log.commands.iter().filter(|c| *c == "Ctrl+C").count());
+        assert_eq!(sent(&log.lock().unwrap()), (1, 1));
+        flipper.transmit_watched(&signal, 433_920_000, &settings, &watch).unwrap();
+        assert_eq!(sent(&log.lock().unwrap()), (1, 1), "it was ended before it began");
+        // The console is usable again.
+        flipper.transmit(&signal[..20], 433_920_000, &settings).unwrap();
+        assert_eq!(sent(&log.lock().unwrap()), (2, 1));
     }
 
     /// The command line of current firmwares answers `subghz` with a refusal (seen on a real Flipper

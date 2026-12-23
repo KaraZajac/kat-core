@@ -3,6 +3,36 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.3.0] - 2026-12-23
+
+### Added
+
+- `analysis::check`: the checksum of a signal that nobody has described, found in a few of its frames. CRCs of 4 to 32
+  bits with any polynomial, start value and order of the bits, sums, and XORed words, wherever in the frame they stand
+  and whatever part of it they are over. `Found::is_sure` tells what is certain from what is only worth a try, and `Check`
+  works the checksum out again for a frame that was changed.
+- `edit`: a press with other bits in it, written back into pulses. The wake-up, the marks and the pauses stay, every copy
+  of the frame gets the change and its checksum, and each pulse gets the length it was meant to have. Of 1,888 bits
+  turned over in KAT's library 1,872 were read back as they were set.
+- `analysis::reverse`: `write` (bits into pulses, by the rules they are read by), `places` (when each bit begins and
+  ends), `Lengths`, `frames`, and `repeats` (a frame that is sent again without a pause).
+- `parts::sent`: everything that was sent for a press, with its wake-up and without the noise beside it.
+  `parts::cut_repeats`.
+- `radio::tx::TxWatch`: how far a transmission is, and a way to end it; `RadioDevice::transmit_watched` in kat-radio, for a
+  HackRF and for a Flipper Zero. A 2-FSK carrier can rest between two bursts (`generate_tx_iq_resting`), as remotes' do.
+- `recording::Recording::of_pulses`: pulses that are in no file, read as a recording is.
+
+### Changed
+
+- `parts::slices`: the noise a receiver hears behind a signal is cut off.
+- kat-radio says in words why a HackRF does not open.
+
+### Fixed
+
+- `analysis::reverse`: a short frame behind a long wake-up, as Honda V0 sends, was read in the wrong line code, and a
+  wake-up was not told from the frame when some bursts held nothing else. One burst with two frames among others with one
+  spoiled the columns of all. No bursts at all was a panic.
+
 ## [1.2.1] - 2026-12-22
 
 ### Fixed

@@ -26,8 +26,9 @@ There are two libraries here, always of the same version:
 | `recording` | A recording opened for looking at, or growing while a radio listens: pulses, frames and button presses on one time line |
 | `lines` | Where each bit of a frame lies in time |
 | `parts` | The presses in a recording and the signals no decoder reads, each with its copies, measured |
+| `edit` | A press with other bits in it, written back into the pulses to be sent |
 | `spectrum` | The spectrum over time of an IQ recording or of live samples, and a burst's carrier up close |
-| `analysis` | The Analyze and Compare reports: pulse widths, clock, line coding, what changes between presses. `analysis::clock` lays a clock through pulses, `analysis::reverse` reads an unknown signal by rules set by hand |
+| `analysis` | The Analyze and Compare reports: pulse widths, clock, line coding, what changes between presses. `analysis::clock` lays a clock through pulses, `analysis::reverse` reads an unknown signal by rules set by hand, `analysis::check` finds its checksum and works it out again |
 | `export` | Flipper `.sub` and KAT `.fob` files |
 | `keystore` | Manufacturer keys, and the user's own key files |
 | `capture`, `vuln_db` | A received signal with everything known about it, and the published vulnerabilities by car |
@@ -41,14 +42,14 @@ What the protocols look like is described in KAT's [docs](https://github.com/Kar
 | Module | What it does |
 |---|---|
 | `devices` | Which radios are plugged in, and what tells two of a kind apart |
-| `RadioDevice` | One radio: receiving, gains, frequency, recording, hopping. What it hears comes as events over a channel |
+| `RadioDevice` | One radio: receiving, gains, frequency, recording, hopping, and sending. What it hears comes as events over a channel |
 | `rx` | The receive side they share, and a tap on the raw samples (`Tap`) for a spectrum |
 | `hopper`, `recorder`, `iq_file` | Frequency hopping, recording raw samples, and playing a recording through the same pipeline |
 
 | Feature | What it adds |
 |---|---|
 | `hackrf` (on by default) | HackRF support. It needs the system's libhackrf to build: `libhackrf-dev`, `hackrf-devel`, `brew install hackrf` |
-| `transmit` | Transmitting with a HackRF or a Flipper Zero. A program built without it holds no code that could. KAT has it; KAT-GUI has not |
+| `transmit` | Transmitting with a HackRF or a Flipper Zero. A program built without it holds no code that could |
 | `gpl-tuners` | RTL-SDR dongles with an E4000, FC0012, FC0013 or FC2580 tuner. Their drivers are under the GPL, and so is then the program |
 
 A program that is to use SoapySDR radios is its own helper process: it calls `soapy_helper_main` when its first
@@ -58,9 +59,9 @@ argument is `SOAPY_HELPER_FLAG`.
 
 ```toml
 [dependencies]
-kat-core = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.1.0" }
+kat-core = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.3.0" }
 # with radios:
-kat-radio = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.1.0" }
+kat-radio = { git = "https://github.com/KaraZajac/kat-core", tag = "v1.3.0" }
 ```
 
 ```rust
@@ -84,7 +85,7 @@ A decoder is added or fixed here, once:
 2. Run the tests. If decodes of the recordings changed, and should have, write the lists again with
    `KAT_UPDATE_GOLDEN=1 cargo test --all-features imports_decode_golden` and read the difference. The recordings in
    `more/` folders have a list and a slower test of their own (`imports_more_decode_golden -- --ignored`).
-3. Set the version in `Cargo.toml` and `radio/Cargo.toml`, describe the change in `CHANGELOG.md`, and tag it (`v1.1.1`).
+3. Set the version in `Cargo.toml` and `radio/Cargo.toml`, describe the change in `CHANGELOG.md`, and tag it (`v1.3.1`).
 4. In each program, name the new tag in `Cargo.toml` (the same one for both libraries) and build it. A new protocol also gets
    its page in KAT's `docs/`.
 

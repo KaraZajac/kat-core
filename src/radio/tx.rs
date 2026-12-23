@@ -15,7 +15,7 @@
 //! [TxStream] owns the samples while libhackrf's TX callback drains them and tells the transmitter
 //! when the last one has left the host (see [TxStream::is_complete]).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use num_complex::Complex;
@@ -23,6 +23,8 @@ use num_complex::Complex;
 use super::demodulator::LevelDuration;
 use super::preset::TxModulation;
 
+/// The frequencies (Hz) KAT's programs send on: where they receive too. A file can name any, and a typo is one as well.
+pub const TX_BAND: std::ops::RangeInclusive<u32> = 300_000_000..=928_000_000;
 /// TX sample rate (the HackRF's, as for receive).
 pub const TX_SAMPLE_RATE: u32 = 2_000_000;
 /// The LO sits this far below the carrier; the waveform is shifted up by the same amount.
@@ -92,6 +94,18 @@ pub fn generate_tx_iq(
     sample_rate: u32,
     offset_hz: f64,
 ) -> Vec<Complex<i8>> {
+    generate_tx_iq_resting(signal, modulation, sample_rate, offset_hz, None)
+}
+
+/// [`generate_tx_iq`], with the carrier of a 2-FSK signal switched off in every low that is `rest_us` µs long or longer, as
+/// remotes do between their bursts. (A CC1101 playing a file sends its lower tone there.)
+pub fn generate_tx_iq_resting(
+    signal: &[LevelDuration],
+    modulation: TxModulation,
+    sample_rate: u32,
+    offset_hz: f64,
+    rest_us: Option<u32>,
+) -> Vec<Complex<i8>> {
     let fs = f64::from(sample_rate);
     let mut out = Vec::with_capacity(tx_sample_count(signal, sample_rate));
     let mut phase = 0.0f64; // cycles, in [0, 1)
@@ -103,7 +117,8 @@ pub fn generate_tx_iq(
         let (freq, on) = match modulation {
             TxModulation::Ook => (offset_hz, pair.level),
             TxModulation::Fsk { deviation_hz } => {
-                (offset_hz + if pair.level { deviation_hz } else { -deviation_hz }, true)
+                let rests = !pair.level && rest_us.is_some_and(|us| pair.duration_us >= us);
+                (offset_hz + if pair.level { deviation_hz } else { -deviation_hz }, !rests)
             }
         };
         let step = freq / fs;
@@ -120,6 +135,37 @@ pub fn generate_tx_iq(
         done = end;
     }
     out
+}
+
+/// A transmission seen from another thread: how much of it has been sent, and a way to end it.
+#[derive(Debug, Default)]
+pub struct TxWatch {
+    stop: AtomicBool,
+    sent: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl TxWatch {
+    /// End the transmission now.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// How much of it has been sent: 0 to 1.
+    pub fn share(&self) -> f32 {
+        let total = self.total.load(Ordering::SeqCst);
+        if total == 0 { 0.0 } else { self.sent.load(Ordering::SeqCst) as f32 / total as f32 }
+    }
+
+    /// The radio tells how far it is.
+    pub fn tell(&self, sent: usize, total: usize) {
+        self.total.store(total, Ordering::SeqCst);
+        self.sent.store(sent.min(total), Ordering::SeqCst);
+    }
 }
 
 /// Samples queued for libhackrf's TX callback, plus the bookkeeping that tells when they have all
@@ -336,6 +382,22 @@ mod tests {
     fn fsk_never_switches_the_carrier_off() {
         let iq = generate_tx_iq(&pairs(&[(false, 500), (true, 500)]), fsk(47_607.42), FS, 0.0);
         assert!(iq.iter().all(|s| s.re != 0 || s.im != 0));
+    }
+
+    /// Between its bursts a 2-FSK carrier is off when that is asked for; a gap between two bits is its lower tone.
+    #[test]
+    fn a_long_low_switches_the_carrier_off() {
+        let sig = pairs(&[(true, 500), (false, 500), (true, 250), (false, 20_000), (true, 500)]);
+        let quiet = |rest: Option<u32>| generate_tx_iq_resting(&sig, fsk(20_000.0), FS, 0.0, rest).iter().map(|s| s.re == 0 && s.im == 0).collect::<Vec<bool>>();
+        assert!(quiet(None).iter().all(|q| !q));
+        let q = quiet(Some(5_000));
+        assert_eq!(q.len(), 2 * 21_750);
+        assert!(q[..2_500].iter().all(|q| !q) && q[2_500..42_500].iter().all(|q| *q) && q[42_500..].iter().all(|q| !q));
+        let watch = TxWatch::default();
+        assert!(watch.share() == 0.0 && !watch.is_stopped());
+        watch.tell(30, 40);
+        watch.stop();
+        assert!(watch.share() == 0.75 && watch.is_stopped());
     }
 
     #[test]

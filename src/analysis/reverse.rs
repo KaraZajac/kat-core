@@ -1,6 +1,9 @@
 //! From pulses to bits by hand: a clock, a line code and a place to begin, laid over many bursts at once. What
 //! Analyze guesses for one capture ([`super::signal`]) can be set here, and seen to be right or wrong.
+//!
+//! And back: [`write`] makes the pulses of a burst with other bits in it.
 
+use super::clock;
 use super::compare::{self, Class, Counter, Field, Frame, Grouping};
 use super::timing::LineCoding;
 use crate::capture::{ModulationType, StoredLevelDuration};
@@ -95,6 +98,13 @@ pub struct Rules {
     pub shift: i32,
 }
 
+impl Rules {
+    /// A bit is a pulse and the gap before it, not the one behind it.
+    fn in_front(&self) -> bool {
+        self.code == Code::PulseWidth && matches!(self.beside, Beside::Opposite { before: true } | Beside::Alike { before: true })
+    }
+}
+
 /// A bit of a burst: what it is, and `None` where the pulses make no sense by the rules.
 pub type Bit = Option<bool>;
 
@@ -109,6 +119,8 @@ pub struct Burst {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Row {
     pub at: usize,
+    /// How many bits the burst has before the first of these.
+    pub first: usize,
     pub bits: Vec<Bit>,
     /// The pulse of the burst each bit begins in.
     pub pulses: Vec<usize>,
@@ -196,12 +208,57 @@ fn whole(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, usize)> {
     bits
 }
 
+/// Every bit of a burst by the rules, with where it begins and ends (µs from the beginning of the burst). The half of a bit
+/// that is only silence, before the burst or after it, counts too.
+pub fn places(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, f64, f64)> {
+    if burst.is_empty() || r.clock_us <= 0.0 {
+        return Vec::new();
+    }
+    let mut starts = vec![0.0];
+    for p in burst {
+        starts.push(starts[starts.len() - 1] + f64::from(p.duration_us));
+    }
+    let end = starts[burst.len()];
+    let mut bits: Vec<(Bit, f64, f64)> = if r.code.is_clocked() {
+        let (ticks, from) = ticks(burst, r);
+        // Where each tick begins: those of a pulse share its time.
+        let mut at = vec![-r.clock_us];
+        let mut k = 1;
+        while k < ticks.len() - 1 {
+            let (pulse, first) = (from[k], k);
+            while k < ticks.len() - 1 && from[k] == pulse {
+                k += 1;
+            }
+            let share = (starts[pulse + 1] - starts[pulse]) / (k - first) as f64;
+            at.extend((0..k - first).map(|i| starts[pulse] + i as f64 * share));
+        }
+        at.extend([end, end + r.clock_us]);
+        let long = if r.code == Code::Levels { 1 } else { 2 };
+        on_ticks(&ticks, r).into_iter().map(|(b, k)| (b, at[k], at[(k + long).min(at.len() - 1)])).collect()
+    } else if r.in_front() {
+        by_pulse(burst, r).into_iter().map(|(b, i)| (b, starts[i.saturating_sub(1)], starts[i + 1])).collect()
+    } else {
+        // A pulse and the gap behind it.
+        by_pulse(burst, r).into_iter().map(|(b, i)| (b, starts[i], starts[(i + 2).min(burst.len())])).collect()
+    };
+    bits.truncate(MOST_BITS);
+    if r.flip {
+        bits.iter_mut().for_each(|b| b.0 = b.0.map(|b| !b));
+    }
+    bits
+}
+
 fn clocked(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, usize)> {
     let (ticks, from) = ticks(burst, r);
+    on_ticks(&ticks, r).into_iter().map(|(b, k)| (b, from[k])).collect()
+}
+
+/// The bits of a burst that is cut into ticks, each with the tick it begins at.
+fn on_ticks(ticks: &[Tick], r: &Rules) -> Vec<(Bit, usize)> {
     // What the burst itself has ends with its last pulse.
     let last = ticks.len() - 1;
     if r.code == Code::Levels {
-        return (1..last).map(|k| (ticks[k].1.then_some(ticks[k].0), from[k])).collect();
+        return (1..last).map(|k| (ticks[k].1.then_some(ticks[k].0), k)).collect();
     }
     // The bit of the two halves at `k`, if they are one.
     let bit = |k: usize| -> Bit {
@@ -219,7 +276,7 @@ fn clocked(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, usize)> {
     let mut k = phase(0);
     while k < last {
         let b = bit(k);
-        bits.push((b, from[k]));
+        bits.push((b, k));
         // Behind a sync mark the bits can stand half a bit further.
         k = if b.is_some() { k + 2 } else { phase((k + 1..k + 4).find(|&i| bit(i).is_some()).unwrap_or(k + 3)) };
     }
@@ -381,17 +438,21 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
     let columns = offsets.iter().zip(&rows).map(|(o, r)| *o as usize + r.len()).max().unwrap_or(0);
     let get = |row: usize, column: usize| column.checked_sub(offsets[row] as usize).and_then(|i| rows[row].get(i));
 
-    let there = |c: usize| (0..rows.len()).filter_map(|i| get(i, c)).count();
+    // Bursts of one value from end to end, a wake-up without its frame, say nothing of where that begins.
+    let speaks = |i: &usize| [true, false].iter().all(|v| rows[*i].iter().any(|b| b.0 == Some(*v)));
+    let speaking: Vec<usize> = (0..rows.len()).filter(speaks).collect();
+    let speaking = if speaking.is_empty() { (0..rows.len()).collect() } else { speaking };
+    let there = |c: usize| speaking.iter().filter_map(|&i| get(i, c)).count();
     let most = |c: usize, what: &dyn Fn(&Bit) -> bool| {
-        let n = (0..rows.len()).filter_map(|i| get(i, c)).filter(|b| what(&b.0)).count();
-        n * 5 > there(c) * 3 && there(c) * 3 >= rows.len()
+        let n = speaking.iter().filter_map(|&i| get(i, c)).filter(|b| what(&b.0)).count();
+        n * 5 > there(c) * 3 && there(c) * 3 >= speaking.len()
     };
     // Not before half of the bursts have begun, and not on when nearly all have ended.
-    let begun = (0..columns).find(|&c| there(c) * 2 >= rows.len()).unwrap_or(0);
-    let columns = (0..columns).rev().find(|&c| there(c) * 5 >= rows.len()).map_or(0, |c| c + 1);
+    let begun = (0..columns).find(|&c| there(c) * 2 >= speaking.len()).unwrap_or(0);
+    let columns = (0..columns).rev().find(|&c| there(c) * 5 >= speaking.len()).map_or(0, |c| c + 1);
     // Nor from where on nothing makes sense in most: the wake-up of the next frame, sent right behind this one.
     let none = |c: usize| most(c, &|b| b.is_none());
-    let columns = (columns / 2..columns.saturating_sub(2)).find(|&c| (c..c + 3).all(none)).unwrap_or(columns);
+    let columns = ((begun + columns) / 2..columns.saturating_sub(2)).find(|&c| (c..c + 3).all(none)).unwrap_or(columns);
     let value = |c: usize| [true, false].into_iter().find(|v| most(c, &|b| *b == Some(*v)));
     // So many bits of one value from a column on.
     let run = |from: usize| value(from).map_or(0, |v| (from..columns).take_while(|&c| value(c) == Some(v)).count());
@@ -425,7 +486,14 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
             us.get(us.len() / 2).map_or(Before::Nothing, |&(us, level)| if level { Before::Pulse(us) } else { Before::Pause(us) })
         }
     };
-    let same = run(first);
+    // The first bits of a burst are often damaged: the wake-up can begin a little later.
+    let mut same = (0..4).map(|k| k + if first + k < columns { run(first + k) } else { 0 }).max().unwrap_or(0);
+    // A column or two on which the bursts do not agree, a mark in some of them, does not end it.
+    while same >= WAKE_UP {
+        let next = first + same;
+        let Some(k) = (1..3).find(|k| next + k < columns && (next..next + k).all(|c| value(c).is_none()) && value(next + k) == value(next - 1)) else { break };
+        same += k + run(next + k);
+    }
     if same >= WAKE_UP && columns - first - same >= WAKE_UP {
         (first, before) = (first + same, Before::WakeUp(same));
     }
@@ -433,8 +501,8 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
     let cut = rows.iter().zip(&offsets).map(|(row, o)| {
         let o = *o as usize;
         let shown = first.saturating_sub(o).min(row.len())..columns.saturating_sub(o).min(row.len());
-        let (bits, pulses) = row.get(shown).unwrap_or(&[]).iter().copied().unzip();
-        Row { at: o.saturating_sub(first), bits, pulses, sound: row.iter().filter(|b| b.0.is_some()).count() }
+        let (bits, pulses) = row.get(shown.clone()).unwrap_or(&[]).iter().copied().unzip();
+        Row { at: o.saturating_sub(first), first: shown.start, bits, pulses, sound: row.iter().filter(|b| b.0.is_some()).count() }
     });
     let rows: Vec<Row> = cut.collect();
     Table { columns: rows.iter().filter(|r| !r.bits.is_empty()).map(|r| r.at + r.bits.len()).max().unwrap_or(0), rows, before }
@@ -453,9 +521,8 @@ pub struct Columns {
     pub counters: Vec<Counter>,
 }
 
-/// Look at what each column does. `presses`: the press each row is a copy of. `button`: what was pressed, where that
-/// is known.
-pub fn columns(table: &Table, presses: &[usize], button: impl Fn(usize) -> Option<String>) -> Columns {
+/// Each press with its cleanest copy's row, in the order of the rows.
+fn cleanest(table: &Table, presses: &[usize]) -> Vec<(usize, usize)> {
     let mut best: Vec<(usize, usize)> = Vec::new();
     let holes = |row: usize| {
         let r = &table.rows[row];
@@ -468,6 +535,25 @@ pub fn columns(table: &Table, presses: &[usize], button: impl Fn(usize) -> Optio
             None => best.push((press, row)),
         }
     }
+    best
+}
+
+/// The frames that can be compared with each other: of each press the cleanest copy, from the first column to where
+/// nearly all of them reach. With each the press and the row. `presses`: the press each row is a copy of.
+pub fn frames(table: &Table, presses: &[usize]) -> Vec<(usize, usize, Vec<bool>)> {
+    let best = cleanest(table, presses);
+    let ends = |row: usize| table.rows[row].bits.iter().take_while(|b| b.is_some()).count() * usize::from(table.rows[row].at == 0);
+    let mut reach: Vec<usize> = best.iter().map(|b| ends(b.1)).filter(|n| *n >= 8).collect();
+    reach.sort_unstable();
+    let bits = reach.get(reach.len() / 5).copied().unwrap_or(0);
+    let whole = best.into_iter().filter(|b| bits > 0 && ends(b.1) >= bits);
+    whole.map(|(press, row)| (press, row, table.rows[row].bits.iter().take(bits).flatten().copied().collect())).collect()
+}
+
+/// Look at what each column does. `presses`: the press each row is a copy of. `button`: what was pressed, where that
+/// is known.
+pub fn columns(table: &Table, presses: &[usize], button: impl Fn(usize) -> Option<String>) -> Columns {
+    let best = cleanest(table, presses);
     let odd = (0..table.columns)
         .map(|c| {
             let (mut ones, mut zeros) = (0, 0);
@@ -477,16 +563,7 @@ pub fn columns(table: &Table, presses: &[usize], button: impl Fn(usize) -> Optio
             ones.min(zeros)
         })
         .collect();
-    // Only presses that are whole can be compared: up to where nearly all of them reach.
-    let ends = |row: usize| table.rows[row].bits.iter().take_while(|b| b.is_some()).count() * usize::from(table.rows[row].at == 0);
-    let mut reach: Vec<usize> = best.iter().map(|b| ends(b.1)).filter(|n| *n >= 8).collect();
-    reach.sort_unstable();
-    let bits = reach.get(reach.len() / 5).copied().unwrap_or(0);
-    let whole = best.iter().filter(|b| bits > 0 && ends(b.1) >= bits).map(|(press, row)| Frame {
-        name: press.to_string(),
-        group: button(*press),
-        bits: table.rows[*row].bits.iter().take(bits).flatten().copied().collect(),
-    });
+    let whole = frames(table, presses).into_iter().map(|(press, _, bits)| Frame { name: press.to_string(), group: button(press), bits });
     let compared = compare::compare(whole.collect(), String::new(), Grouping::Button, Vec::new());
     let fields = if compared.distinct < 2 { Vec::new() } else { joined(compared.fields(), compared.distinct) };
     Columns { presses: best, odd, fields, counters: compared.counters }
@@ -510,6 +587,325 @@ fn joined(fields: Vec<Field>, distinct: usize) -> Vec<Field> {
         }
     }
     out
+}
+
+/// A frame that is sent again without a pause has this many bits at least.
+const AGAIN: usize = 36;
+
+/// Where in a burst the same frame begins once more, without a pause before it: the pulses to cut it at.
+pub fn repeats(burst: &[StoredLevelDuration], r: &Rules) -> Vec<usize> {
+    let bits = whole(burst, r);
+    let n = bits.len();
+    if n < 2 * AGAIN {
+        return Vec::new();
+    }
+    // A wake-up is the same at any distance, and can be longer than the frames behind it.
+    let wake_up = bits.iter().skip(1).take_while(|b| b.0 == bits[1].0).count() + 1;
+    let begin = if wake_up > 2 * AGAIN { wake_up - AGAIN } else { 0 };
+    if n - begin < 2 * AGAIN {
+        return Vec::new();
+    }
+    // The longest stretch that is the same so many bits further on; a bit that is damaged now and then breaks none.
+    let stretch = |lag: usize| -> (usize, usize) {
+        let (mut best, mut from, mut score) = ((0, 0), begin, 0i32);
+        for i in begin..n - lag {
+            if score <= 0 {
+                (from, score) = (i, 0);
+            }
+            score += if bits[i].0 == bits[i + lag].0 { 1 } else { -12 };
+            if score > 0 && score as usize > best.1 {
+                best = (from, i + 1 - from);
+            }
+        }
+        best
+    };
+    let mut found: Option<(usize, usize, usize)> = None;
+    for lag in AGAIN..=n - begin - AGAIN {
+        let (from, long) = stretch(lag);
+        // Nearly the whole frame, not a part of it that is like another part.
+        if long < AGAIN.max(lag * 4 / 5) || found.is_some_and(|f| f.2 >= long) {
+            continue;
+        }
+        // A tone is the same at any distance, and so is a short pattern that goes on and on: neither is a frame.
+        let some = &bits[from..from + lag.min(n - from)];
+        let ones = some.iter().filter(|b| b.0 == Some(true)).count();
+        let plain = ones * 8 < some.len() || ones * 8 > some.len() * 7 || (1..=8).any(|k| some.iter().zip(&some[k..]).filter(|(a, b)| a.0 == b.0).count() * 100 > (some.len() - k) * 92);
+        if !plain {
+            found = Some((from, lag, long));
+        }
+    }
+    let Some((from, lag, long)) = found else { return Vec::new() };
+    // The pulse the copy that begins with bit `i` begins with. One that both the bit before and this one are in stays with
+    // the frame that ends; if it is a gap, neither needs it.
+    let cut = |i: usize| {
+        let (a, b, q) = (bits[i - 1].0, bits[i].0, bits[i].1);
+        let shared = match r.code {
+            Code::Manchester => a.is_some() && b.is_some() && a != b,
+            Code::Levels => a.is_some() && a == b,
+            _ => false,
+        };
+        q + usize::from(shared && burst[q].level)
+    };
+    // The last copy ends with the burst, and so tells where the others end; else each begins with its mark, or where
+    // the stretch begins that is the same.
+    let end = from + lag + long;
+    let mut starts: Vec<usize> = if n - end <= 2 {
+        (1..).map(|k| n.checked_sub(k * lag)).take_while(Option::is_some).flatten().filter(|&i| i >= from + lag / 2 && i >= AGAIN).collect()
+    } else {
+        let mark = |i: usize| (i.saturating_sub(8)..(i + 8).min(n)).find(|&k| bits[k].0.is_none()).unwrap_or(i);
+        (1..).map(|k| from + k * lag).take_while(|i| *i < end && n - i >= AGAIN).map(mark).filter(|&i| i >= AGAIN).collect()
+    };
+    starts.sort_unstable();
+    let mut out: Vec<usize> = starts.into_iter().map(cut).collect();
+    out.dedup();
+    out
+}
+
+/// How long the pulses of a signal are meant to be (µs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lengths {
+    /// In the codes without a clock: the pulse of a 0 and of a 1, and the gap that goes with it (0 and 1 as they are
+    /// sent, before [`Rules::flip`]).
+    pub pulse: [f64; 2],
+    pub gap: [f64; 2],
+    /// They are whole numbers of ticks of a clock: how long one is, and what the receiver made on pulses too long by.
+    pub clock: Option<(f64, f64)>,
+}
+
+/// How near to a length a pulse is to be meant as that.
+const MEANT: f64 = 0.22;
+/// Up to so many ticks a pulse's length says how many it is.
+const COUNTED: f64 = 8.4;
+
+impl Lengths {
+    pub fn of(bursts: &[Burst], r: &Rules) -> Self {
+        if r.code.is_clocked() {
+            let (t, two) = (r.clock_us, 2.0 * r.clock_us);
+            return Self { pulse: [t, two], gap: [t, two], clock: Some((t, r.skew_us)) };
+        }
+        let some = sample(bursts);
+        let front = r.in_front();
+        // What stands for each bit, in the middle of all that do.
+        let mut seen: [[Vec<f64>; 2]; 2] = Default::default();
+        for b in &some {
+            for (bit, i) in by_pulse(&b.pulses, r) {
+                let gap = if front { i.checked_sub(1) } else { Some(i + 1) }.and_then(|g| b.pulses.get(g));
+                if let Some(bit) = bit {
+                    seen[0][usize::from(bit)].push(f64::from(b.pulses[i].duration_us));
+                    seen[1][usize::from(bit)].extend(gap.map(|g| f64::from(g.duration_us)));
+                }
+            }
+        }
+        let middle = |of: &mut Vec<f64>| {
+            of.sort_by(f64::total_cmp);
+            of.get(of.len() / 2).copied()
+        };
+        let [mut pulse, mut gap] = seen.map(|two| two.map(|mut of| middle(&mut of)));
+        // Of a bit that never comes: the border is as far from one length as from the other, and what is always the same
+        // is so for it too.
+        let border = |us: f64| r.clock_us * r.clock_us / us;
+        for (own, other) in [(0, 1), (1, 0)] {
+            let of_gap = r.code == Code::GapLength || !matches!(r.beside, Beside::Fixed(_));
+            pulse[own] = pulse[own].or(pulse[other].map(|us| if r.code == Code::PulseWidth { border(us) } else { us }));
+            gap[own] = gap[own].or(gap[other].map(|us| if of_gap { border(us) } else { us }));
+        }
+        let or = |of: [Option<f64>; 2]| [of[0].unwrap_or(r.clock_us * 0.7), of[1].unwrap_or(r.clock_us * 1.4)];
+        let measured = Self { pulse: or(pulse), gap: or(gap), clock: None };
+        // Most remotes count them all with one clock: then what the receiver did to them can be taken out again.
+        let guess = measured.pulse.into_iter().chain(measured.gap).fold(f64::MAX, f64::min);
+        let longest = some.iter().max_by_key(|b| b.pulses.len());
+        let laid = longest.and_then(|b| clock::lay(&b.pulses, guess, 0.0)).filter(|c| c.fits >= 0.85 && c.jitter <= 0.14);
+        let Some(c) = laid else { return measured.evened(r) };
+        let whole = |us: f64, level: bool| {
+            let x = (us - if level { c.skew_us } else { -c.skew_us }) / c.tick_us;
+            ((x - x.round()).abs() < 0.2 && (1.0..=COUNTED).contains(&x.round())).then(|| x.round() * c.tick_us)
+        };
+        match [whole(measured.pulse[0], true), whole(measured.pulse[1], true), whole(measured.gap[0], false), whole(measured.gap[1], false)] {
+            [Some(a), Some(b), Some(d), Some(e)] => Self { pulse: [a, b], gap: [d, e], clock: Some((c.tick_us, c.skew_us)) },
+            _ => measured.evened(r),
+        }
+    }
+
+    /// Where a pulse and a gap are of the same two lengths, what makes all pulses longer than the gaps, or shorter, is the
+    /// receiver.
+    fn evened(self, r: &Rules) -> Self {
+        let twin = match (r.code, r.beside) {
+            (Code::PulseWidth, Beside::Opposite { .. }) => [1, 0],
+            (Code::PulseWidth, Beside::Alike { .. }) => [0, 1],
+            _ => return self,
+        };
+        let apart = |b: usize| self.pulse[b] - self.gap[twin[b]];
+        let (skew, short) = ((apart(0) + apart(1)) / 4.0, self.pulse[0].min(self.gap[0]).min(self.gap[1]));
+        if (apart(0) - apart(1)).abs() > 0.12 * short || skew.abs() > 0.3 * short {
+            return self;
+        }
+        let same = |b: usize| (self.pulse[b] + self.gap[twin[b]]) / 2.0;
+        Self { pulse: [same(0), same(1)], gap: [same(twin[0]), same(twin[1])], clock: None }
+    }
+
+    /// How long a pulse was meant to be.
+    fn meant(&self, p: &StoredLevelDuration) -> f64 {
+        let us = f64::from(p.duration_us);
+        if let Some((tick, skew)) = self.clock {
+            // What was added to it is taken off. A long pause, or a mark between two whole numbers, is what it is.
+            let fair = (us - if p.level { skew } else { -skew }).max(1.0);
+            let x = fair / tick;
+            return if (0.5..=COUNTED).contains(&x) && (x - x.round()).abs() < 0.3 { x.round() * tick } else { fair };
+        }
+        let near = if p.level { &self.pulse } else { &self.gap }.iter().copied().min_by(|a, b| (a - us).abs().total_cmp(&(b - us).abs()));
+        near.filter(|m| (m - us).abs() <= MEANT * m).unwrap_or(us)
+    }
+}
+
+/// Pulses put together: neighbours of one level are one pulse, and a burst begins and ends with one that is on.
+#[derive(Default)]
+struct Wire {
+    out: Vec<(bool, f64)>,
+}
+
+impl Wire {
+    fn push(&mut self, level: bool, us: f64) {
+        match self.out.last_mut() {
+            Some(last) if last.0 == level => last.1 += us,
+            _ => self.out.push((level, us)),
+        }
+    }
+
+    fn level(&self) -> bool {
+        self.out.last().is_some_and(|p| p.0)
+    }
+
+    fn done(self) -> Vec<StoredLevelDuration> {
+        let on = |p: &(bool, f64)| p.0;
+        let (Some(a), Some(z)) = (self.out.iter().position(on), self.out.iter().rposition(on)) else { return Vec::new() };
+        // To whole µs without adding up what is cut off.
+        let (mut at, mut told) = (0.0, 0u64);
+        self.out[a..=z]
+            .iter()
+            .map(|(level, us)| {
+                at += us;
+                let end = at.round() as u64;
+                let duration_us = u32::try_from(end - told).unwrap_or(u32::MAX).max(1);
+                told = end.max(told + 1);
+                StoredLevelDuration { level: *level, duration_us }
+            })
+            .collect()
+    }
+}
+
+/// The pulses of `burst` with `bits` in the place of those of its `row`, which was read by `r`. What stands before them
+/// and after them stays, a bit that is None as well, and every pulse gets the length it was meant to have. There can be
+/// more bits than before, or fewer. The first `skip` pulses of the burst are left out: noise.
+pub fn write(burst: &[StoredLevelDuration], r: &Rules, row: &Row, bits: &[Bit], lengths: &Lengths, skip: usize) -> Vec<StoredLevelDuration> {
+    if burst.is_empty() || r.clock_us <= 0.0 {
+        return Vec::new();
+    }
+    let raw = |b: bool| b != r.flip;
+    let mut out = Wire::default();
+    if r.code.is_clocked() {
+        let (ticks, from) = ticks(burst, r);
+        let places = on_ticks(&ticks, r);
+        // How many ticks each pulse was cut into, not counting the silence on either side of the burst.
+        // And the first of them.
+        let (mut cut, mut head) = (vec![0usize; burst.len()], vec![0usize; burst.len()]);
+        for k in (1..ticks.len() - 1).rev() {
+            (cut[from[k]], head[from[k]]) = (cut[from[k]] + 1, k);
+        }
+        // What the receiver did to this burst: less, or more, than it did to the others.
+        let mut off = [(0.0, 0.0); 2];
+        for p in burst.iter().skip(skip.max(row.pulses.first().copied().unwrap_or(0))) {
+            let n = (f64::from(p.duration_us) - if p.level { r.skew_us } else { -r.skew_us }) / r.clock_us;
+            if n < 2.5 && n.round() >= 1.0 {
+                let o = &mut off[usize::from(p.level)];
+                *o = (o.0 + f64::from(p.duration_us) - n.round() * r.clock_us, o.1 + 1.0);
+            }
+        }
+        let skew = if off[0].1 > 7.0 && off[1].1 > 7.0 { (off[1].0 / off[1].1 - off[0].0 / off[0].1) / 2.0 } else { r.skew_us };
+        let us = |k: usize| {
+            if k == 0 || k + 1 == ticks.len() {
+                return r.clock_us;
+            }
+            let (p, n) = (&burst[from[k]], cut[from[k]] as f64);
+            let fair = (f64::from(p.duration_us) - if p.level { skew } else { -skew }).max(1.0);
+            if (fair / r.clock_us - n).abs() <= 0.3 {
+                return r.clock_us;
+            }
+            // A pause keeps its length: its ends are a tick each. So does a mark that is no whole number of them.
+            if fair > (n + 0.4) * r.clock_us && n == 3.0 && r.code != Code::Levels {
+                if k == head[from[k]] + 1 { fair - 2.0 * r.clock_us } else { r.clock_us }
+            } else {
+                fair / n
+            }
+        };
+        let size = if r.code == Code::Levels { 1 } else { 2 };
+        let begins = |i: usize| places.get(i).map_or(ticks.len(), |p| p.1);
+        // (In a differential code everything behind a bit that was changed is the other way round, up to a pause.)
+        let turns = r.code == Code::Differential;
+        let pause = |k: usize| !ticks[k].0 && cut[from[k]] == 3 && f64::from(burst[from[k]].duration_us) > 2.5 * r.clock_us;
+        let copy = |out: &mut Wire, range: std::ops::Range<usize>| {
+            let mut turned = turns && range.start > 0 && !out.out.is_empty() && out.level() != ticks[range.start - 1].0;
+            for k in range.filter(|&k| k == 0 && skip == 0 || k > 0 && from[k] >= skip) {
+                turned &= !pause(k);
+                out.push(ticks[k].0 != turned, us(k));
+            }
+        };
+        let after = |i: usize| match places.get(i) {
+            Some((Some(_), k)) => (k + size).min(ticks.len()),
+            Some(_) => begins(i + 1),
+            None => ticks.len(),
+        };
+        copy(&mut out, 0..begins(row.first));
+        for (i, b) in bits.iter().enumerate() {
+            match b {
+                // What was not changed is as it was: its halves can be parts of a mark.
+                Some(b) if row.bits.get(i) == Some(&Some(*b)) => copy(&mut out, begins(row.first + i)..(begins(row.first + i) + size).min(ticks.len())),
+                Some(b) => {
+                    let (b, before) = (raw(*b), out.level());
+                    let halves = match r.code {
+                        Code::Manchester => [b, !b],
+                        Code::Differential => [!before, before == b],
+                        _ => [b, b],
+                    };
+                    halves[..size].iter().for_each(|h| out.push(*h, r.clock_us));
+                }
+                None if i < row.bits.len() => copy(&mut out, begins(row.first + i)..begins(row.first + i + 1)),
+                None => {}
+            }
+        }
+        let end = if row.bits.is_empty() { begins(row.first) } else { after(row.first + row.bits.len() - 1) };
+        copy(&mut out, end..ticks.len());
+        return out.done();
+    }
+    // A bit is a pulse and the gap behind it, or the one before it.
+    let front = r.in_front();
+    let starts = |i: usize| row.pulses.get(i).map(|p| p - usize::from(front && *p > 0));
+    let copy = |out: &mut Wire, range: std::ops::Range<usize>| range.filter(|i| *i >= skip).filter_map(|i| burst.get(i)).for_each(|p| out.push(p.level, lengths.meant(p)));
+    let first = starts(0).unwrap_or(burst.len());
+    // The last bit ends with its gap: where that is a pause it stays.
+    let last = row.pulses.last().map_or(burst.len(), |p| p + 1 + usize::from(!front));
+    let pause = (!front).then(|| burst.get(last.wrapping_sub(1))).flatten().filter(|p| !p.level && f64::from(p.duration_us) > 2.7 * lengths.gap[0].max(lengths.gap[1]));
+    copy(&mut out, 0..first);
+    for (i, b) in bits.iter().enumerate() {
+        // What was not changed is as it was: the last pulse can be longer than any other, to end the frame.
+        let same = row.bits.get(i) == Some(b) && (i + 1 < row.bits.len() || bits.len() == row.bits.len());
+        let Some(b) = b.filter(|_| !same) else {
+            if let Some(from) = starts(i) {
+                copy(&mut out, from..starts(i + 1).unwrap_or(last));
+            }
+            continue;
+        };
+        let b = usize::from(raw(b));
+        let (pulse, gap) = (lengths.pulse[b], lengths.gap[b]);
+        if front {
+            out.push(false, gap);
+            out.push(true, pulse);
+        } else {
+            out.push(true, pulse);
+            out.push(false, if i + 1 == bits.len() { pause.map_or(gap, |p| lengths.meant(p)) } else { gap });
+        }
+    }
+    copy(&mut out, last..burst.len());
+    out.done()
 }
 
 /// How well rules suit bursts.
@@ -579,18 +975,43 @@ pub fn judge(bursts: &[Burst], r: &Rules, table: &Table) -> Fit {
     Fit { bits, bad, covered: ((worth + tone as f64) / there.max(1.0)).min(1.0), alike: if both > 0.0 { same / both } else { 1.0 } }
 }
 
-/// The pulses at the beginning and at the end of a burst that are of one length, as their gaps are.
-fn tone(burst: &[StoredLevelDuration]) -> usize {
-    let run = |pulses: &mut dyn Iterator<Item = &StoredLevelDuration>| {
-        let mut first: [Option<u32>; 2] = [None; 2];
-        let same = pulses.take_while(|p| {
+/// How many of these pulses, from the first on, are of one length, as their gaps are.
+fn run<'a>(pulses: impl Iterator<Item = &'a StoredLevelDuration>) -> usize {
+    let mut first: [Option<u32>; 2] = [None; 2];
+    pulses
+        .take_while(|p| {
             let usual = *first[usize::from(p.level)].get_or_insert(p.duration_us);
             p.duration_us.abs_diff(usual) * 4 <= usual
-        });
-        same.filter(|p| p.level).count()
-    };
-    let (front, back) = (run(&mut burst.iter()), run(&mut burst.iter().rev()));
-    [front, back].into_iter().filter(|n| *n >= 5).sum()
+        })
+        .count()
+}
+
+/// The pulses at the beginning and at the end of a burst that are of one length, as their gaps are.
+fn tone(burst: &[StoredLevelDuration]) -> usize {
+    [run(burst.iter()), run(burst.iter().rev())].into_iter().map(|n| n.div_ceil(2)).filter(|n| *n >= 5).sum()
+}
+
+/// A burst without most of the wake-up before it, which can have many times the pulses of what follows: so many that are
+/// all of about one length, one in ten aside.
+fn body(burst: &[StoredLevelDuration]) -> &[StoredLevelDuration] {
+    let usual = [false, true].map(|level| {
+        let mut us: Vec<u32> = burst.iter().take(33).filter(|p| p.level == level).map(|p| p.duration_us).collect();
+        us.sort_unstable();
+        us.get(us.len() / 2).copied().unwrap_or(0)
+    });
+    let (mut long, mut odd) = (0, 0);
+    for (i, p) in burst.iter().enumerate() {
+        let usual = usual[usize::from(p.level)];
+        if p.duration_us.abs_diff(usual) * 5 > usual * 2 {
+            odd += 1;
+            if odd * 10 > i + 10 {
+                break;
+            }
+        } else {
+            long = i;
+        }
+    }
+    &burst[if long >= 40 { long - 24 } else { 0 }..]
 }
 
 /// The border between short and long among lengths of one kind.
@@ -613,7 +1034,7 @@ fn sample(bursts: &[Burst]) -> Vec<Burst> {
     // Whole presses, so that their copies can be compared.
     let mut presses: Vec<usize> = bursts.iter().map(|b| b.press).collect();
     presses.dedup();
-    let every = presses.len().div_ceil(16);
+    let every = presses.len().div_ceil(16).max(1);
     let kept: Vec<usize> = presses.into_iter().step_by(every).collect();
     let mut seen = std::collections::HashMap::new();
     bursts
@@ -651,7 +1072,7 @@ fn best_of(bursts: &[Burst], code: Code, clock: Option<(f64, f64)>) -> Option<(R
         }
     } else {
         let of = |level: bool| -> Vec<f64> {
-            bursts.iter().flat_map(|b| b.pulses.iter().take(b.pulses.len().max(1) - 1)).filter(|p| p.level == level).map(|p| f64::from(p.duration_us)).collect()
+            bursts.iter().map(|b| body(&b.pulses)).flat_map(|b| b.iter().take(b.len().max(1) - 1)).filter(|p| p.level == level).map(|p| f64::from(p.duration_us)).collect()
         };
         let border_us = border(of(code == Code::PulseWidth))?;
         let r = Rules { clock_us: border_us, ..base };
@@ -739,6 +1160,40 @@ mod tests {
 
     const DATA: [u64; 3] = [0x5A3C_9F01_77E2, 0x5A3C_9F02_1B40, 0x5A3C_9F03_C5D9];
 
+    /// Every burst written again as it is, and with other, more and fewer bits, is read as it was written.
+    fn written_is_read(all: &[Burst], r: &Rules) {
+        let (table, lengths) = (read(all, r), Lengths::of(all, r));
+        for (b, row) in all.iter().zip(&table.rows) {
+            // Every bit is where its pulse is, and begins where the one before it ends.
+            let (bits, at) = (whole(&b.pulses, r), places(&b.pulses, r));
+            assert_eq!(bits.iter().map(|b| b.0).collect::<Vec<_>>(), at.iter().map(|b| b.0).collect::<Vec<_>>());
+            let mut start = 0.0;
+            for (i, p) in b.pulses.iter().enumerate() {
+                let end = start + f64::from(p.duration_us);
+                let within = (start - r.clock_us * if r.in_front() { 2.7 } else { 1.0 }) - 0.5..end;
+                assert!(bits.iter().zip(&at).filter(|(b, _)| b.1 == i).all(|(_, a)| within.contains(&a.1) && a.2 > a.1), "{r:?}");
+                start = end;
+            }
+            let sound: Vec<_> = at.windows(2).filter(|w| w[0].0.is_some() && w[1].0.is_some()).collect();
+            assert!(sound.len() > 30 && sound.iter().all(|w| (w[0].2 - w[1].1).abs() < 0.01), "{r:?}");
+            let mut other = row.bits.clone();
+            other[3] = other[3].map(|b| !b);
+            other[20] = other[20].map(|b| !b);
+            let mut more = row.bits.clone();
+            more.extend([Some(true), Some(false), Some(false)]);
+            for bits in [row.bits.clone(), other, more, row.bits[..40].to_vec()] {
+                let pulses = write(&b.pulses, r, row, &bits, &lengths, 0);
+                assert!(pulses[0].level && pulses[pulses.len() - 1].level && pulses.windows(2).all(|w| w[0].level != w[1].level));
+                let again: Vec<Bit> = whole(&pulses, r).into_iter().map(|b| b.0).collect();
+                assert_eq!(&again[row.first..(row.first + bits.len()).min(again.len())], &bits[..bits.len().min(again.len() - row.first)], "{r:?}");
+            }
+            // As it is, it differs from what was received by what the receiver did to it.
+            let same = write(&b.pulses, r, row, &row.bits, &lengths, 0);
+            assert_eq!(same.len(), b.pulses.len());
+            assert!(same.iter().zip(&b.pulses).all(|(a, b)| a.duration_us.abs_diff(b.duration_us) <= 70), "{r:?}");
+        }
+    }
+
     #[test]
     fn manchester_after_a_wake_up_and_a_pause() {
         for skew in [0, 45, -60] {
@@ -759,6 +1214,8 @@ mod tests {
                 assert!(row.pulses.len() == 48 && (23..=26).contains(&row.pulses[0]) && row.pulses[47] + 2 >= b.pulses.len(), "{:?}", row.pulses);
             }
             assert!(judge(&all, &r, &table).is_good());
+            written_is_read(&all, &r);
+            written_is_read(&all, &Rules { flip: true, ..r });
             assert_eq!(values(&read(&all, &Rules { flip: true, ..r }).rows[0].bits), bits(!DATA[0], 48));
             assert_eq!(values(&read(&all, &Rules { shift: 5, ..r }).rows[0].bits), bits(DATA[0], 43));
             // Another code is no way to read it: what stands beside the pulses is no help.
@@ -806,7 +1263,160 @@ mod tests {
             for (b, row) in all.iter().zip(&table.rows) {
                 assert_eq!(values(&row.bits), bits(DATA[b.press], 40), "{r:?}");
             }
+            written_is_read(&all, &r);
         }
+    }
+
+    /// A mark that is no whole number of ticks, in the middle of the frame, stays as it is, and so do the bits beside it.
+    #[test]
+    fn marks_stay_when_bits_are_changed() {
+        let mut all = Vec::new();
+        for (press, data) in DATA.iter().enumerate() {
+            let mut pulses = wire(&[(&halves(&bits(0x5A_C3F0, 24)), 0)], 500, 12);
+            for (level, duration_us) in [(false, 500), (true, 750), (false, 750), (true, 750), (false, 500)] {
+                pulses.push(StoredLevelDuration { level, duration_us });
+            }
+            pulses.dedup_by(|b, a| a.level == b.level && { a.duration_us += b.duration_us; true });
+            pulses.extend(wire(&[(&halves(&bits(*data | 1 << 47, 48)), 0)], 500, 12));
+            // It begins and ends with a long carrier.
+            pulses.insert(0, StoredLevelDuration { level: false, duration_us: 512 });
+            pulses.insert(0, StoredLevelDuration { level: true, duration_us: 9_012 });
+            pulses.extend([(false, 988), (true, 7_012)].map(|(level, duration_us)| StoredLevelDuration { level, duration_us }));
+            all.push(Burst { pulses, press });
+        }
+        let r = guess(&all, None, Some((500.0, 12.0))).unwrap();
+        let (table, lengths) = (read(&all, &r), Lengths::of(&all, &r));
+        assert_eq!(r.code, Code::Manchester);
+        for (b, row) in all.iter().zip(&table.rows) {
+            let mark = |p: &[StoredLevelDuration]| p.iter().filter(|p| (700..=800).contains(&p.duration_us)).count();
+            let mut other = row.bits.clone();
+            let last = other.len() - 7;
+            other[last] = other[last].map(|b| !b);
+            let made = write(&b.pulses, &r, row, &other, &lengths, 0);
+            assert_eq!((mark(&b.pulses), mark(&made)), (3, 3), "{made:?}");
+            assert!(made[0].duration_us.abs_diff(9_000) < 7 && made[made.len() - 1].duration_us.abs_diff(7_000) < 7, "{made:?}");
+            assert_eq!(b.pulses.iter().map(|p| p.duration_us).sum::<u32>().abs_diff(made.iter().map(|p| p.duration_us).sum()) / 100, 0);
+        }
+    }
+
+    /// A frame that is sent three times in one go, with a mark or a short wake-up before each.
+    #[test]
+    fn a_burst_is_cut_where_the_frame_begins_again() {
+        let mut next = 0x1234_5678_9ABC_DEF1u64;
+        for mark in [true, false] {
+            for skew in [0, 40, -40] {
+                next = next.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                let frame = bits(next >> 8 | 1 << 47, 48);
+                let mut on: Vec<bool> = halves(&[true; 40]);
+                for _ in 0..3 {
+                    on.extend(if mark { vec![false, false, false, true, true, true] } else { halves(&[true; 9]) });
+                    on.extend(halves(&frame));
+                }
+                let burst = wire(&[(&on, 0)], 250, skew);
+                let r = Rules { code: Code::Manchester, flip: false, clock_us: 250.0, skew_us: f64::from(skew), beside: Beside::Fixed(0.0), line_up: LineUp::Shared, shift: 0 };
+                let cuts = repeats(&burst, &r);
+                assert_eq!(cuts.len(), 2, "{mark} {skew}");
+                let ends: Vec<usize> = std::iter::once(0).chain(cuts).chain([burst.len()]).collect();
+                let rows: Vec<Burst> = ends.windows(2).map(|w| Burst { pulses: burst[w[0]..w[1]].to_vec(), press: 0 }).collect();
+                for b in &rows {
+                    let own: Vec<Bit> = whole(&b.pulses, &r).into_iter().map(|b| b.0).collect();
+                    let want: Vec<Bit> = frame[..47].iter().map(|b| Some(*b)).collect();
+                    assert!(own.windows(47).any(|w| w == want), "{mark} {skew}: {own:?}");
+                }
+            }
+        }
+        // A tone, one frame, or two that are not the same are left alone.
+        let r = Rules { code: Code::Manchester, flip: false, clock_us: 250.0, skew_us: 0.0, beside: Beside::Fixed(0.0), line_up: LineUp::Shared, shift: 0 };
+        for on in [halves(&[true; 300]), halves(&bits(DATA[0], 48)), halves(&[bits(DATA[0], 48), bits(DATA[1] ^ 0x3333_0F0F_5A5A, 48)].concat())] {
+            assert!(repeats(&wire(&[(&on, 0)], 250, 0), &r).is_empty());
+        }
+    }
+
+    /// Bits as pairs of a pulse and a gap that are alike, short or long.
+    fn pairs(on: impl Iterator<Item = bool>) -> Vec<StoredLevelDuration> {
+        // No receiver tells every pulse the same.
+        on.enumerate().flat_map(|(i, long)| [true, false].map(|level| StoredLevelDuration { level, duration_us: if long { 500 } else { 250 } + (i as u32 * 37 % 61) })).collect()
+    }
+
+    /// 320 short pairs wake the receiver up, and only 56 bits follow (Honda V0). Some presses are over before those.
+    #[test]
+    fn a_short_frame_behind_a_long_wake_up() {
+        let mut all = Vec::new();
+        for (press, data) in DATA.iter().enumerate() {
+            all.push(Burst { pulses: pairs(std::iter::repeat_n(false, 320).chain([true; 4]).chain(bits(*data, 48))), press });
+        }
+        for press in 3..8 {
+            all.push(Burst { pulses: pairs(std::iter::repeat_n(false, 320)), press });
+        }
+        let r = guess(&all, Some(Code::PulseWidth), Some((250.0, 0.0))).unwrap();
+        assert_eq!((r.code, matches!(r.beside, Beside::Alike { .. })), (Code::PulseWidth, true), "{r:?}");
+        let table = read(&all, &r);
+        assert_eq!((table.columns, table.before), (52, Before::WakeUp(320)), "{r:?}");
+        let presses: Vec<usize> = all.iter().map(|b| b.press).collect();
+        let found = frames(&table, &presses);
+        assert_eq!(found.len(), 3);
+        for (press, _, f) in &found {
+            assert_eq!(f[..], [vec![true; 4], bits(DATA[*press], 48)].concat());
+        }
+    }
+
+    /// The frame twice, with a mark and a short wake-up between, behind a wake-up many times as long (Suzuki V0).
+    #[test]
+    fn a_frame_again_behind_a_long_wake_up() {
+        for data in DATA {
+            let mut burst = pairs(std::iter::repeat_n(false, 320).chain(bits(data | 0xF << 44, 48)));
+            burst.extend([(false, 2_000), (true, 2_000)].map(|(level, duration_us)| StoredLevelDuration { level, duration_us }));
+            burst.dedup_by(|b, a| a.level == b.level && { a.duration_us += b.duration_us; true });
+            burst.push(StoredLevelDuration { level: false, duration_us: 250 });
+            burst.extend(pairs(std::iter::repeat_n(false, 15).chain(bits(data | 0xF << 44, 48))));
+            let r = Rules { code: Code::PulseWidth, flip: false, clock_us: 360.0, skew_us: 0.0, beside: Beside::Alike { before: false }, line_up: LineUp::Shared, shift: 0 };
+            let cuts = repeats(&burst, &r);
+            assert_eq!(cuts.len(), 1, "{cuts:?}");
+            let all: Vec<Burst> = [&burst[..cuts[0]], &burst[cuts[0]..]].map(|b| Burst { pulses: b.to_vec(), press: 0 }).into();
+            let table = read(&all, &r);
+            assert!(table.rows.iter().all(|row| row.at == 0 && values(&row.bits[..47]) == bits(data | 0xF << 44, 48)[..47]), "{table:?}");
+        }
+    }
+
+    /// One burst holds two frames, where the others have one each: the columns are those of the one frame.
+    #[test]
+    fn a_burst_with_two_frames_among_others() {
+        let one = |data: u64| -> Vec<StoredLevelDuration> {
+            let us = |level: bool, duration_us: u32| StoredLevelDuration { level, duration_us };
+            let mut out: Vec<StoredLevelDuration> = (0..8).flat_map(|_| [us(true, 400), us(false, 400)]).collect();
+            out.extend([us(true, 1_200), us(false, 800)]);
+            out.extend(bits(data, 48).into_iter().flat_map(|b| if b { [us(true, 800), us(false, 400)] } else { [us(true, 400), us(false, 800)] }));
+            out
+        };
+        let mut all: Vec<Burst> = (0..9).map(|i| Burst { pulses: one(DATA[i / 3]), press: i / 3 }).collect();
+        all[4].pulses = [one(DATA[1]), one(DATA[1])].concat();
+        let r = guess(&all, Some(Code::PulseWidth), None).unwrap();
+        let table = read(&all, &r);
+        assert_eq!(table.columns, 48, "{table:?}");
+        for (b, row) in all.iter().zip(&table.rows) {
+            assert_eq!(values(&row.bits), bits(DATA[b.press], 48));
+        }
+    }
+
+    /// The bits a differential code puts on the wire depend on the level before them.
+    #[test]
+    fn a_differential_code_is_written_as_it_is_read() {
+        let mut all = Vec::new();
+        for (press, data) in DATA.iter().enumerate() {
+            let mut level = false;
+            let mut on: Vec<bool> = Vec::new();
+            for b in std::iter::repeat_n(true, 14).chain(bits(*data, 48)) {
+                level = !level;
+                on.push(level);
+                level = level != b;
+                on.push(level);
+            }
+            all.push(Burst { pulses: wire(&[(&on, 0)], 300, 25), press });
+        }
+        let r = fit(&all, Code::Differential, Some((300.0, 25.0))).unwrap();
+        let table = read(&all, &r);
+        assert!(table.rows.iter().all(|r| r.at == 0 && r.first >= 10), "{table:?}");
+        written_is_read(&all, &r);
     }
 
     #[test]
@@ -816,6 +1426,7 @@ mod tests {
         for (b, row) in all.iter().zip(read(&all, &r).rows) {
             assert_eq!(values(&row.bits), bits(DATA[b.press] | 1 << 47 | 1, 48), "{r:?}");
         }
+        written_is_read(&all, &r);
     }
 
     /// Wake-ups of different lengths, and a burst whose beginning was missed: the data still stands in line.

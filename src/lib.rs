@@ -17,6 +17,7 @@
 pub mod analysis;
 pub mod b64;
 pub mod capture;
+pub mod edit;
 pub mod export;
 #[cfg(feature = "gpu")]
 pub mod gpu;

@@ -8,6 +8,7 @@
 //! - [signal]: the "Analyze" report of any capture with raw pulses: modulation, pulse widths, rows
 //!   and repeats, a trial decode to bits, a waveform and the protocols with similar timing.
 
+pub mod check;
 pub mod clock;
 pub mod compare;
 pub mod reverse;

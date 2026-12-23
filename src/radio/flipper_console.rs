@@ -17,6 +17,7 @@ use crate::protocols::{LocatedFrame, StreamLocator};
 
 use super::demodulator::LevelDuration;
 use super::preset::{self, PresetDef, RfPreset, TxModulation};
+use super::tx::TxWatch;
 
 /// The Flipper's console: a byte stream both ways. A read waits a little (desktop: 20 ms) and
 /// returns `TimedOut` / `WouldBlock` when nothing came; `Ok(0)` means the console closed.
@@ -249,6 +250,11 @@ impl Console {
 
     /// Put `file` on the SD card and play it once; the Flipper's refusal as the error.
     pub fn transmit(&mut self, file: &str, air_us: u64) -> Result<()> {
+        self.transmit_watched(file, air_us, &TxWatch::default())
+    }
+
+    /// The same, with `watch` to see how far it is and to end it: every firmware stops playing at Ctrl+C.
+    pub fn transmit_watched(&mut self, file: &str, air_us: u64, watch: &TxWatch) -> Result<()> {
         if !self.tx_dir_ready {
             // "already exists" when they do; a missing SD card shows in the write below.
             for dir in ["/ext/apps_data", TX_DIR] {
@@ -257,9 +263,35 @@ impl Console {
             self.tx_dir_ready = true;
         }
         self.write_file(TX_FILE, file.as_bytes())?;
+        if watch.is_stopped() {
+            return Ok(());
+        }
+        let line = format!("subghz tx_from_file {TX_FILE} 1 {}", self.tx_device);
+        self.send(format!("{line}\r").as_bytes())?;
         // tx_from_file waits 200 ms before it keys the radio.
-        let timeout = Duration::from_micros(air_us) + Duration::from_secs(10);
-        let out = self.command(&format!("subghz tx_from_file {TX_FILE} 1 {}", self.tx_device), timeout)?;
+        let begins = Instant::now() + Duration::from_millis(200);
+        let end = begins + Duration::from_micros(air_us) + Duration::from_secs(10);
+        let mut stopping = false;
+        let out = loop {
+            if let Some(out) = self.read_until(PROMPT, Duration::from_millis(50))? {
+                break clean_output(&out, &line);
+            }
+            let on = Instant::now().saturating_duration_since(begins).as_micros() as u64;
+            watch.tell(on.min(air_us) as usize, air_us as usize);
+            let late = Instant::now() >= end;
+            if (late || watch.is_stopped()) && !stopping {
+                self.send(b"\x03")?;
+                stopping = true;
+            }
+            if late {
+                // Still running? The console is to be usable again.
+                let _ = self.read_until(PROMPT, Duration::from_secs(2));
+                bail!("`{line}` did not finish in time");
+            }
+        };
+        if !stopping {
+            watch.tell(air_us as usize, air_us as usize);
+        }
         match tx_refusal(&out) {
             Some(why) => Err(anyhow!("the Flipper did not transmit: {why}")),
             None => Ok(()),

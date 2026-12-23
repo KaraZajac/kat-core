@@ -98,11 +98,14 @@ pub fn find_devices() -> (Vec<FoundRadio>, Option<String>) {
 
 /// Open the HackRF a controller is for.
 fn open_hackrf(serial: Option<&str>) -> Result<libhackrf::HackRf> {
-    use anyhow::Context;
-    match serial {
-        Some(s) => libhackrf::HackRf::open_by_serial(s).with_context(|| format!("Failed to open HackRF {s}")),
-        None => libhackrf::HackRf::open().context("Failed to open HackRF device"),
-    }
+    let opened = match serial {
+        Some(s) => libhackrf::HackRf::open_by_serial(s),
+        None => libhackrf::HackRf::open(),
+    };
+    opened.map_err(|e| {
+        tracing::warn!("HackRF {} did not open: {e:?}", serial.unwrap_or("(the first)"));
+        anyhow::anyhow!("The HackRF was {}", describe_open_error(&e))
+    })
 }
 
 impl HackRfController {
@@ -221,6 +224,20 @@ impl HackRfController {
         frequency: u32,
         settings: &super::tx::TxSettings,
     ) -> Result<()> {
+        self.transmit_watched(signal, frequency, settings, None, &super::tx::TxWatch::default())
+    }
+
+    /// [`HackRfController::transmit`] with a 2-FSK carrier switched off in every low of `rest_us` µs or more, and `watch` to
+    /// see how far it is and to end it.
+    #[cfg(feature = "transmit")]
+    pub fn transmit_watched(
+        &mut self,
+        signal: &[LevelDuration],
+        frequency: u32,
+        settings: &super::tx::TxSettings,
+        rest_us: Option<u32>,
+        watch: &super::tx::TxWatch,
+    ) -> Result<()> {
         if !self.hackrf_available {
             tracing::warn!("HackRF not available - simulating transmission");
             return Ok(());
@@ -241,7 +258,7 @@ impl HackRfController {
             if settings.amp { "on" } else { "off" }
         );
 
-        let result = transmit_signal_hackrf(signal, frequency, settings, self.serial.as_deref());
+        let result = transmit_signal_hackrf(signal, frequency, settings, self.serial.as_deref(), rest_us, watch);
 
         // Resume receiving if we were before (also after a failed transmission)
         if was_receiving {
@@ -320,7 +337,7 @@ fn describe_open_error(e: &libhackrf::error::HackrfError) -> String {
             super::USB_ACCESS_HINT
         ),
         E::Libusb | E::Busy => "found but cannot be opened (another program, e.g. hackrf_transfer or GQRX, may be using it)".to_string(),
-        other => format!("cannot be opened ({other:?})"),
+        other => format!("found but cannot be opened ({other:?})"),
     }
 }
 
@@ -602,7 +619,7 @@ fn run_receiver_hackrf(
     let stopped = hackrf.stop_rx();
     let _ = processor.join();
     if let Some(e) = lost {
-        anyhow::bail!("the HackRF stopped streaming ({e:?}): unplugged, or a USB error");
+        anyhow::bail!("The HackRF stopped streaming ({e:?}): it was unplugged, or there was a USB error");
     }
     stopped.context("Failed to stop RX")?;
 
@@ -707,9 +724,11 @@ fn transmit_signal_hackrf(
     frequency: u32,
     settings: &super::tx::TxSettings,
     serial: Option<&str>,
+    rest_us: Option<u32>,
+    watch: &super::tx::TxWatch,
 ) -> Result<()> {
     use super::tx::{
-        generate_tx_iq, tx_lo_frequency, TxStream, LIBHACKRF_TRANSFER_COUNT, TX_LO_OFFSET_HZ,
+        generate_tx_iq_resting, tx_lo_frequency, TxStream, LIBHACKRF_TRANSFER_COUNT, TX_LO_OFFSET_HZ,
         TX_SAMPLE_RATE,
     };
     use anyhow::Context;
@@ -729,11 +748,15 @@ fn transmit_signal_hackrf(
     // Generate the samples first: nothing is keyed until they are ready (and nothing absurdly long
     // is generated at all).
     super::tx::check_tx_air_time(signal)?;
-    let samples = generate_tx_iq(signal, settings.modulation, TX_SAMPLE_RATE, TX_LO_OFFSET_HZ);
+    let samples = generate_tx_iq_resting(signal, settings.modulation, TX_SAMPLE_RATE, TX_LO_OFFSET_HZ, rest_us);
     let total = samples.len();
     let stream = Arc::new(TxStream::new(samples));
     tracing::debug!("Generated {} TX samples", total);
 
+    // Ended before it began: nothing is keyed.
+    if watch.is_stopped() {
+        return Ok(());
+    }
     let hackrf = open_hackrf(serial)?;
     hackrf.set_sample_rate(TX_SAMPLE_RATE).context("Failed to set sample rate")?;
     hackrf
@@ -752,8 +775,10 @@ fn transmit_signal_hackrf(
     let air_ms = (total as u64 * 1000) / u64::from(TX_SAMPLE_RATE);
     let in_flight_ms = (LIBHACKRF_TRANSFER_COUNT as u64 * 131_072 * 1000) / u64::from(TX_SAMPLE_RATE);
     let deadline = Instant::now() + Duration::from_millis(air_ms + in_flight_ms + TX_TIMEOUT_SLACK_MS);
-    while !stream.is_complete() && Instant::now() < deadline {
+    while !stream.is_complete() && !watch.is_stopped() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
+        // What is queued has not been sent yet.
+        watch.tell(stream.sent().saturating_sub(LIBHACKRF_TRANSFER_COUNT * 131_072), total);
     }
     let completed = stream.is_complete();
     if completed {
@@ -766,6 +791,11 @@ fn transmit_signal_hackrf(
     let sent = stream.sent();
     stopped.context("Failed to stop TX")?;
 
+    if watch.is_stopped() && !completed {
+        tracing::info!("Transmission stopped before its end");
+        return Ok(());
+    }
+    watch.tell(sent, total);
     if !completed {
         if sent < total {
             anyhow::bail!("Transmission stalled: {sent} of {total} samples sent before the timeout");
@@ -786,7 +816,7 @@ mod rx_tests {
         use libhackrf::error::HackrfError as E;
         assert!(describe_open_error(&E::NotFound).starts_with("not found"));
         assert!(describe_open_error(&E::Libusb).contains("another program"));
-        assert_eq!(describe_open_error(&E::NoMem), "cannot be opened (NoMem)");
+        assert_eq!(describe_open_error(&E::NoMem), "found but cannot be opened (NoMem)");
     }
 
     #[test]

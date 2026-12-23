@@ -1,6 +1,7 @@
 //! What a recording holds: the presses decoders read, and the signals none of them does.
 
 use crate::analysis::clock::{self, Clock};
+use crate::analysis::reverse::{self, Rules};
 use crate::analysis::signal::{self, KnownTiming, Row, RowKind, SignalReport, Source};
 use crate::analysis::timing::LineCoding;
 use crate::capture::{ModulationType, RfModulation, StoredLevelDuration};
@@ -25,6 +26,12 @@ const BETWEEN_US: u32 = 8_000;
 const WINDOW: usize = 32;
 const ALIKE: f64 = 1.25;
 const PAUSE_US: u32 = 1_500;
+/// A mark before a frame is shorter than this (µs); a longer pulse is what a receiver makes of silence.
+const MARK_US: u32 = 20_000;
+/// Of what is before a press this much (µs) can be a part of it.
+const LEAD_US: u64 = 1_200_000;
+/// A tone this long (µs) before a press is its wake-up.
+const WAKES_US: u64 = 40_000;
 /// How often what is left over is searched once more, for another kind of signal.
 const SEARCHES: usize = 8;
 
@@ -110,7 +117,9 @@ pub fn parts(rec: &Recording) -> Vec<Part> {
         let near = |(pulses, clock): &(Range<usize>, f64)| {
             let (a, b) = (rec.starts[pulses.start], rec.starts[pulses.end]);
             let gap = |p: &Part| a.saturating_sub(p.end_us).max(p.start_us.saturating_sub(b));
-            let fits = |i: usize| clocks[i].iter().any(|te| same_clock(*clock, f64::from(*te)));
+            // (A tone right before it is one whatever its clock: a remote can wake its receiver with other pulses.)
+            let tone = || even(&stored(rec, pulses.clone()));
+            let fits = |i: usize| clocks[i].iter().any(|te| same_clock(*clock, f64::from(*te))) || out[i].start_us >= b && gap(&out[i]) < WAKES_US && tone();
             (0..out.len()).filter(|&i| gap(&out[i]) < TOGETHER_US && fits(i)).min_by_key(|&i| gap(&out[i]))
         };
         let Some((k, i)) = found.iter().enumerate().find_map(|(k, f)| near(f).map(|i| (k, i))) else { break };
@@ -141,6 +150,122 @@ pub fn parts(rec: &Recording) -> Vec<Part> {
 fn clocks_of(rec: &Recording, part: &Part) -> Vec<u32> {
     let decoder = part.copies.iter().find_map(|c| c.frame).and_then(|f| registry().get(&rec.frames[f].protocol));
     decoder.map(|d| std::iter::once(d.timing()).chain(d.timing_variants()).map(|t| t.te_short).collect()).unwrap_or_default()
+}
+
+/// Everything of `part` that was sent, copy by copy: with the wake-up before each, which a decoder does not count to its
+/// frame, and without the noise a decoder took along. A copy ends where the next begins at the latest.
+pub fn sent(rec: &Recording, part: &Part) -> Vec<Range<usize>> {
+    let clocks: Vec<u32> = clocks_of(rec, part);
+    // Not into the part before it.
+    let mut floor = part.copies.first().map_or(0, |c| rec.pulse_at(rec.starts[c.pulses.start].saturating_sub(LEAD_US)).unwrap_or(0));
+    let mut out = Vec::new();
+    for (i, c) in part.copies.iter().enumerate() {
+        if c.pulses.end > floor {
+            let from = begins(rec, floor, c.pulses.start.max(floor)..c.pulses.end, &clocks);
+            let limit = part.copies.get(i + 1).map_or(rec.pulses.len(), |n| n.pulses.start);
+            floor = ends(rec, from..c.pulses.end).min(limit.max(c.pulses.end));
+            out.push(from..floor);
+        }
+    }
+    out
+}
+
+/// The lengths that pulses (1) and gaps (0) often have in a stretch of a recording.
+fn common(rec: &Recording, at: Range<usize>) -> [Vec<u32>; 2] {
+    let mut common: [Vec<u32>; 2] = Default::default();
+    for (level, of) in common.iter_mut().enumerate() {
+        let mut us: Vec<u32> = rec.pulses[at.clone()].iter().filter(|p| usize::from(p.level) == level).map(|p| p.duration_us).collect();
+        us.sort_unstable();
+        let least = (us.len() / 16).max(2);
+        let mut i = 0;
+        while i < us.len() {
+            // Those that are as long as this one, or a little longer.
+            let n = us[i..].partition_point(|v| *v <= us[i] + us[i] / 4);
+            if n >= least {
+                of.push(us[i + n / 2]);
+            }
+            i += n.max(1);
+        }
+    }
+    common
+}
+
+/// Two lengths are about the same.
+fn near(a: u32, b: u32) -> bool {
+    a.abs_diff(b) * 5 <= a.max(b)
+}
+
+/// The end of these pulses without the noise an FM receiver makes behind a signal: pulses of any length, some of them
+/// shorter than any the signal has.
+fn without_noise(rec: &Recording, at: Range<usize>) -> usize {
+    const TAIL: usize = 24;
+    if at.len() < 3 * TAIL {
+        return at.end;
+    }
+    let tail = at.end - TAIL;
+    let lengths = common(rec, at.start.max(tail.saturating_sub(160))..tail);
+    let Some(least) = lengths.iter().flatten().min().map(|us| us * 3 / 5) else { return at.end };
+    let us = |i: usize| rec.pulses[i].duration_us;
+    let odd = |i: &usize| !lengths[usize::from(rec.pulses[*i].level)].iter().any(|c| near(us(*i), *c));
+    let noise = |k: &usize| {
+        let rest = *k..at.end;
+        odd(k) && rest.len() >= 3 && rest.clone().filter(odd).count() * 10 >= rest.len() * 7 && rest.filter(|i| us(*i) < least).count() >= 2
+    };
+    let end = (tail..at.end).find(noise).unwrap_or(at.end);
+    // It ends with a pulse.
+    if end < at.end && !rec.pulses[end - 1].level { end - 1 } else { end }
+}
+
+/// Where `copy` ends: a gap that is as long as those of the bits was ended by a pulse, which no decoder needs.
+fn ends(rec: &Recording, copy: Range<usize>) -> usize {
+    let quiet = without_noise(rec, copy.clone());
+    if quiet < copy.end {
+        return quiet;
+    }
+    let gaps = rec.pulses[copy.clone()].iter().filter(|p| !p.level && p.duration_us < PAUSE_US * 4).map(|p| p.duration_us);
+    let mut gaps: Vec<u32> = gaps.collect();
+    gaps.sort_unstable();
+    let long = gaps.get(gaps.len() * 9 / 10).copied().unwrap_or(0);
+    let last = &rec.pulses[copy.end - 1];
+    let open = !last.level && last.duration_us * 4 <= long * 5;
+    let pulse = rec.pulses.get(copy.end).filter(|p| open && p.level && p.duration_us <= long.max(1_000) * 2);
+    copy.end + usize::from(pulse.is_some())
+}
+
+/// Where the signal begins that `copy` is of: before that, perhaps, but not before `floor`. Noise is pulses of any
+/// length. A wake-up has the lengths of what follows it, or is a tone.
+fn begins(rec: &Recording, floor: usize, copy: Range<usize>, clocks: &[u32]) -> usize {
+    // The lengths that are common in the last part of the copy, and the protocol's own.
+    let sure = copy.end - (copy.len() / 2).max(copy.len().min(16));
+    let mut common = common(rec, sure..copy.end);
+    common.iter_mut().for_each(|of| of.extend(clocks));
+    let (mut from, mut score, mut best) = (sure, 0i32, 0i32);
+    let mut last: [u32; 2] = [0; 2];
+    for i in (floor..sure).rev() {
+        let (level, us) = (rec.pulses[i].level, rec.pulses[i].duration_us);
+        let l = usize::from(level);
+        if !level && u64::from(us) >= WAKES_US {
+            break;
+        }
+        let known = near(us, last[l]) || common[l].iter().any(|c| near(us, *c));
+        score += if known { 1 } else { -2 };
+        last[l] = us;
+        if score > best && level {
+            (best, from) = (score, i);
+        }
+        if score < best - 12 {
+            break;
+        }
+    }
+    // What a decoder took for the frame's beginning is a mark of its own: a few pulses unlike the others.
+    let mark = |at: Range<usize>| rec.pulses[at].iter().all(|p| p.duration_us < MARK_US);
+    if from > copy.start && from - copy.start <= 4 && mark(copy.start..from) {
+        return copy.start;
+    }
+    // So is a long pulse with a long gap, right before it.
+    let most = common.iter().flatten().copied().max().unwrap_or(0);
+    let header = from >= floor + 2 && rec.pulses[from - 2].level && mark(from - 2..from) && rec.pulses[from - 2..from].iter().all(|p| p.duration_us * 4 > most * 5);
+    if header { from - 2 } else { from }
 }
 
 /// The clocks are one, or one is twice the other: a wake-up can be sent at half the speed.
@@ -239,12 +364,34 @@ pub fn slices(rec: &Recording, parts: &[Part], of: &[usize], pause_us: u32) -> V
                 let first = (from..to).find(|&i| rec.pulses[i].level);
                 let last = (from..to).rev().find(|&i| rec.pulses[i].level);
                 if let (Some(a), Some(z)) = (first, last) {
-                    if z + 1 - a >= MIN_SLICE && !even(&stored(rec, a..z + 1)) {
-                        out.push(Slice { part, pulses: a..z + 1 });
+                    let end = without_noise(rec, a..z + 1);
+                    if end - a >= MIN_SLICE && !even(&stored(rec, a..end)) {
+                        out.push(Slice { part, pulses: a..end });
                     }
                 }
                 from = to + 1;
             }
+        }
+    }
+    out
+}
+
+/// The bursts cut once more, where a frame begins again without a pause before it. The same, if there is none.
+pub fn cut_repeats(rec: &Recording, slices: Vec<Slice>, rules: &Rules) -> Vec<Slice> {
+    let cuts: Vec<Vec<usize>> = slices.iter().map(|s| reverse::repeats(&stored(rec, s.pulses.clone()), rules)).collect();
+    // In a few of many it is chance.
+    if cuts.iter().filter(|c| !c.is_empty()).count() * 4 < slices.len() {
+        return slices;
+    }
+    let mut out = Vec::new();
+    for (s, cuts) in slices.into_iter().zip(cuts) {
+        let mut from = s.pulses.start;
+        for to in cuts.into_iter().map(|c| s.pulses.start + c).chain([s.pulses.end]) {
+            let on = |i: &usize| rec.pulses[*i].level;
+            if let (Some(a), Some(z)) = ((from..to).find(on), (from..to).rev().find(on)) {
+                out.push(Slice { part: s.part, pulses: a..z + 1 });
+            }
+            from = to;
         }
     }
     out
@@ -623,6 +770,51 @@ mod tests {
         assert_eq!((s.start_us, s.end_us, s.copies.len()), (p.start_us, p.end_us, 3));
         assert_eq!(measure(&rec, &s).bits, Some(37));
         assert_eq!((stretch(&rec, 0, rec.length_us()).unwrap().copies.len() > 3, stretch(&rec, 5, 5)), (true, None));
+    }
+
+    /// What was sent of a press is more than what its decoder counts to the frame: the wake-up before it, and the pulse
+    /// that ends its last gap. Noise is not.
+    #[test]
+    fn a_press_is_everything_that_was_sent() {
+        let mut raw: Vec<i64> = vec![130, -210, 90, -1_300, 460, -120, 230, -75_000];
+        // 20 pairs, a pause, then 48 bits in pulses of 400 and 800, with a gap behind each, ended by a pulse.
+        raw.extend([400, -400].repeat(20));
+        *raw.last_mut().unwrap() = -4_000;
+        raw.extend((0..48).flat_map(|i| if 0x9C3A_51F0_E2D7u64 >> i & 1 == 1 { [800, -400] } else { [400, -800] }));
+        raw.extend([400, -60_000, 70, -190, 1_250, -330, 60, -2_100]);
+        let mut rec = Recording::for_tests(&raw);
+        let copy = 48..48 + 96;
+        assert!(rec.pulses[copy.start].level && !rec.pulses[copy.end - 1].level);
+        let part = Part { press: None, start_us: rec.starts[copy.start], end_us: rec.starts[copy.end], copies: vec![Copy { pulses: copy.clone(), frame: None }] };
+        assert_eq!(sent(&rec, &part), vec![8..copy.end + 1]);
+        // Noise a decoder took along.
+        let part = Part { copies: vec![Copy { pulses: 0..copy.end, frame: None }], ..part };
+        assert_eq!(sent(&rec, &part), vec![8..copy.end + 1]);
+        // The long header of a frame without a wake-up.
+        rec = Recording::for_tests(&[&raw[..8], &[1_500, -1_500], &raw[48..]].concat());
+        let part = Part { copies: vec![Copy { pulses: 8..10 + 96, frame: None }], ..part };
+        assert_eq!(sent(&rec, &part), vec![8..10 + 97]);
+    }
+
+    /// Behind the last bit a receiver hears its own noise for a moment, before it is quiet.
+    #[test]
+    fn noise_behind_a_signal_is_cut_off() {
+        let bits: Vec<i64> = (0..64).flat_map(|i| if 0x9C3A_51F0_E2D7_3B64u64 >> i & 1 == 1 { [500, -500] } else { [250, -250] }).collect();
+        let noise = [331, -158, 53, -108, 51, -346, 105, -90_000];
+        let rec = Recording::for_tests(&[&bits[..], &noise].concat());
+        let copy = Copy { pulses: 0..bits.len() + 7, frame: None };
+        let part = Part { press: None, start_us: 0, end_us: rec.starts[copy.pulses.end], copies: vec![copy] };
+        assert_eq!(sent(&rec, &part), vec![0..bits.len() - 1]);
+        assert_eq!(slices(&rec, std::slice::from_ref(&part), &[0], 5_000), vec![Slice { part: 0, pulses: 0..bits.len() - 1 }]);
+        // Without it, or with one short pulse in the last bits, it is as it was.
+        for end in [vec![-90_000], vec![-250, 90, -250, 250, -90_000]] {
+            let mut raw = bits.clone();
+            raw.pop();
+            raw.extend(&end);
+            let rec = Recording::for_tests(&raw);
+            let copy = Copy { pulses: 0..raw.len() - 1, frame: None };
+            assert_eq!(slices(&rec, &[Part { copies: vec![copy], ..part.clone() }], &[0], 5_000), vec![Slice { part: 0, pulses: 0..raw.len() - 1 }]);
+        }
     }
 
     #[test]
