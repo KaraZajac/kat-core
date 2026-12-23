@@ -8,7 +8,7 @@ use crate::capture::{Capture, CaptureStatus, RfModulation, StoredLevelDuration};
 use crate::radio::preset::{format_hex_bytes, parse_hex_bytes, RfPreset};
 
 /// User-provided metadata for .fob export
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FobMetadata {
     pub year: Option<u32>,
     pub make: String,
@@ -287,6 +287,17 @@ pub fn export_fob(
     std::fs::write(path, json)?;
     tracing::info!("Exported .fob v2 to {:?}", path);
     Ok(())
+}
+
+/// What the text of a `.fob` file says of the car and besides the signal; None: it is no `.fob`.
+pub fn metadata_of(content: &str) -> Option<FobMetadata> {
+    let own = |s: Option<String>| s.map(|s| s.trim().to_string()).unwrap_or_default();
+    if let Ok(fob) = serde_json::from_str::<FobFile>(content) {
+        let v = fob.vehicle;
+        return Some(FobMetadata { year: v.year, make: own(Some(v.make)), model: own(v.model), region: own(v.region), command: own(v.command), notes: own(v.notes) });
+    }
+    let c = serde_json::from_str::<FobFileV1>(content).ok()?.capture;
+    Some(FobMetadata { year: c.year, make: own(Some(c.make)), model: own(c.model), ..FobMetadata::default() })
 }
 
 /// Import a .fob file and return a Capture (supports v1 and v2 formats)

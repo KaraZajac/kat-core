@@ -14,3 +14,4 @@ pub mod compare;
 pub mod reverse;
 pub mod signal;
 pub mod timing;
+pub mod values;

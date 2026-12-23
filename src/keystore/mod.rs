@@ -2,6 +2,7 @@
 //! Matches ProtoPirate key types (keys.c: KIA_KEY1..4). Loaded at startup instead of keystore_dir.
 
 mod embedded;
+pub mod files;
 
 use std::convert::TryInto;
 use std::sync::OnceLock;

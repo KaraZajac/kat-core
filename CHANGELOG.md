@@ -11,6 +11,14 @@ All notable changes to kat-core are documented here. What changed before it was 
   part are a CRC-16/XMODEM over the button, the remote and the counter. All 5,730 frames of the 28 Mazda recordings in
   the library have it right, and of 6,000 frames with one to three bits turned over none did. Mazda V2 shows a damaged
   frame as one that fails; Mazda V1's reader, which needs no preamble, no longer takes one for a frame.
+- `recording`: opens KAT's `.fob` files, with what they say of the car.
+- `save`: one press of a recording as a file of its own: a `.fob`, a Flipper RAW file or a Flipper key file. Of the first
+  press of each of 575 remotes in the library every file reads back as the same press.
+- `keystore::files`: the key files in the user's folder, what each is for and how many keys are in it, and `load`, which
+  reads them all.
+- `protocols::catalogue`: what there is to know of every protocol without a signal of it, for a program's pages.
+- `analysis::values`: where in a remote's frames its number, its button and its counter stand, found by comparing the
+  frames with what the decoder reads.
 
 ### Fixed
 

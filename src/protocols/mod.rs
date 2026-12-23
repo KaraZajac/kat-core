@@ -23,6 +23,7 @@
 mod common;
 /// "Add Manually": new gate / garage remotes of a chosen type (Flipper-ARF / doctor-firmware).
 pub mod add_manually;
+pub mod catalogue;
 pub mod flipper_key;
 /// Native buttons of the gate / garage remotes ("Send button…", button labels).
 pub mod gate_buttons;

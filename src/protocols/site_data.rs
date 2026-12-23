@@ -71,6 +71,7 @@ fn entry(reg: &ProtocolRegistry, order: &[&'static str], i: &info::ProtocolInfo)
         "encoder": dec.map(|d| d.supports_encoding()),
         "buttons": buttons,
         "generic_buttons": i.buttons.is_none(),
+        "page": super::catalogue::page(i.name),
     })
 }
 

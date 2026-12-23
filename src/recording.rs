@@ -1,9 +1,9 @@
 //! A recording opened for looking at: its pulses on one time line, the frames KAT's decoders read in
 //! them, and the button presses those frames belong to.
 //!
-//! A Flipper `.sub` is that time line already. An IQ recording is put on it by the receive pipeline:
-//! each burst's pulses where the burst was, silence between them. Nothing here writes a file or opens
-//! a radio.
+//! A Flipper `.sub` is that time line already, and so is KAT's `.fob`. An IQ recording is put on it by the
+//! receive pipeline: each burst's pulses where the burst was, silence between them. Nothing here opens a
+//! radio.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -13,6 +13,7 @@ use std::sync::{Once, OnceLock};
 
 use crate::capture::{Capture, RfModulation, StoredLevelDuration};
 use crate::export::flipper::{parse_sub_content, SubContent};
+use crate::export::fob::{self, FobMetadata};
 use crate::lines::{self, Line};
 use crate::parts;
 use crate::protocols::{self, DecodedSignal, ProtocolRegistry, ProtocolTiming};
@@ -21,6 +22,7 @@ use crate::radio::preset::RfPreset;
 use crate::radio::iq_file::{parse_name_hints, sidecar_hints, IqFileSpec, MAX_FILE_RATE, MIN_FILE_RATE};
 use crate::radio::pipeline::{Burst as RxBurst, RxPipeline};
 use crate::radio::LevelDuration;
+use chrono::{DateTime, Utc};
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +47,7 @@ const MAX_IQ_BYTES: u64 = 2_500_000_000;
 pub enum Kind {
     /// Pulses recorded by a Flipper (`.sub` RAW).
     Pulses,
-    /// One saved frame without its pulses (a `.sub` key file).
+    /// One saved frame without its pulses (a `.sub` key file, or a `.fob` that was saved without them).
     Key,
     /// Raw radio samples.
     Iq(IqInfo),
@@ -194,6 +196,9 @@ pub struct Recording {
     pub bursts: Vec<Burst>,
     /// What was wrong with the file, when it could still be read.
     pub note: Option<String>,
+    /// What a `.fob` says of the car, and when it was recorded.
+    pub about: Option<FobMetadata>,
+    pub recorded: Option<DateTime<Utc>>,
 }
 
 fn load_keys() {
@@ -210,15 +215,18 @@ pub(crate) fn registry() -> &'static ProtocolRegistry {
     })
 }
 
+/// The files [`open`] reads, by what their names end in.
+pub const EXTENSIONS: [&str; 10] = ["sub", "fob", "cs8", "cu8", "cf32", "C8", "C16", "c8", "c16", "cs16"];
+
 /// Whether [`open`] reads files with this name.
 pub fn can_open(path: &Path) -> bool {
-    crate::export::has_extension(path, "sub") || IqFormat::from_path(path).is_some()
+    ["sub", "fob"].iter().any(|e| crate::export::has_extension(path, e)) || IqFormat::from_path(path).is_some()
 }
 
 /// Whether the file is one to open, without reading it.
 pub fn check(path: &Path) -> Result<(), String> {
     if !can_open(path) {
-        return Err("Only Flipper .sub files and IQ recordings (.cs8, .cu8, .cf32, .C8, .C16) can be opened".to_string());
+        return Err("Only Flipper .sub files, KAT's .fob files and IQ recordings (.cs8, .cu8, .cf32, .C8, .C16) can be opened".to_string());
     }
     let bytes = std::fs::metadata(path).map_err(unreadable)?.len();
     if bytes > MAX_IQ_BYTES {
@@ -237,7 +245,13 @@ pub fn open_as(path: &Path, set: Option<IqSettings>) -> Result<Recording, String
     check(path)?;
     load_keys();
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let recording = if IqFormat::from_path(path).is_some() { open_iq(path, name, set) } else { open_sub(path, name) }?;
+    let recording = if IqFormat::from_path(path).is_some() {
+        open_iq(path, name, set)
+    } else if crate::export::has_extension(path, "fob") {
+        open_fob(path, name)
+    } else {
+        open_sub(path, name)
+    }?;
     if recording.kind != Kind::Key && recording.length_us() == 0 {
         return Err("It is empty".to_string());
     }
@@ -271,6 +285,45 @@ fn open_sub(path: &Path, name: String) -> Result<Recording, String> {
             Ok(r)
         }
     }
+}
+
+/// KAT's own file: one press with what was read in it. The pulses are read again, so that a file of an older KAT says what
+/// the decoders know today.
+fn open_fob(path: &Path, name: String) -> Result<Recording, String> {
+    let bytes = std::fs::read(path).map_err(unreadable)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let c = fob::parse_fob(&text, 0).map_err(|e| format!("It is not a .fob file: {e:#}"))?;
+    let kind = if c.raw_pairs.is_empty() { Kind::Key } else { Kind::Pulses };
+    let mut r = Recording::empty(path, name, kind, c.frequency);
+    r.modulation = c.received_rf.or(c.rf_preset.as_ref().and_then(|p| p.rf()));
+    r.preset = c.rf_preset.as_ref().map(|p| p.label());
+    r.rf_preset = c.rf_preset.clone();
+    r.about = fob::metadata_of(&text);
+    r.recorded = Some(c.timestamp);
+    for p in &c.raw_pairs {
+        r.push(LevelDuration::new(p.level, p.duration_us));
+    }
+    if r.pulses.is_empty() {
+        let Some(protocol) = c.protocol.clone() else { return Err("There is no signal in it".to_string()) };
+        r.add_frame(protocol, c.decoded_signal(), 0..0);
+        return Ok(r);
+    }
+    let mut reg = ProtocolRegistry::new();
+    // What KAT received itself was split into an AM and an FM path, and any protocol can be on either; a Flipper's preset
+    // says which it was.
+    let found = match c.received_rf {
+        Some(path) => reg.process_signal_stream_path_located(&r.pulses, c.frequency, Some(path)),
+        None => reg.process_signal_stream_rf_located(&r.pulses, c.frequency, r.modulation),
+    };
+    for (protocol, signal, at) in found {
+        r.add_frame(protocol, signal, at);
+    }
+    r.bursts = r.find_bursts();
+    if let (true, Some(protocol)) = (r.frames.is_empty(), &c.protocol) {
+        let number = c.serial.map_or(String::new(), |s| format!(" {s:X}"));
+        r.note = Some(format!("The file says this is {protocol}{number}, but no decoder reads that in its pulses"));
+    }
+    Ok(r)
 }
 
 fn open_iq(path: &Path, name: String, set: Option<IqSettings>) -> Result<Recording, String> {
@@ -529,6 +582,8 @@ impl Recording {
             presses: Vec::new(),
             bursts: Vec::new(),
             note: None,
+            about: None,
+            recorded: None,
         }
     }
 
