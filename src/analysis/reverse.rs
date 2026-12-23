@@ -673,8 +673,8 @@ fn best_of(bursts: &[Burst], code: Code, clock: Option<(f64, f64)>) -> Option<(R
 /// The rules that suit the bursts best, of any code. `hint`: the code they are probably in.
 pub fn guess(bursts: &[Burst], hint: Option<Code>, clock: Option<(f64, f64)>) -> Option<Rules> {
     let some = sample(bursts);
-    // The codes that say the most of a signal first: any signal is levels of some length.
-    let order = hint.into_iter().chain([Code::Manchester, Code::PulseWidth, Code::GapLength, Code::Levels]);
+    // The codes that say the most of a signal first: any signal is levels of some length, whatever the hint.
+    let order = hint.into_iter().filter(|c| *c != Code::Levels).chain([Code::Manchester, Code::PulseWidth, Code::GapLength, Code::Levels]);
     let mut best: Option<(Rules, Fit)> = None;
     for code in order {
         let Some((r, f)) = best_of(&some, code, clock) else { continue };

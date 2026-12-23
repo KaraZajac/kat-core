@@ -11,6 +11,7 @@ All notable changes to kat-core are documented here. What changed before it was 
   as sent could be those of the wake-up before the frame.
 - `lines`: Honda V1, Chrysler V0, Volvo S40, Subaru V2 and a few more read their pulses in a way of their own; their
   frames' bits are found and have their places now.
+- `analysis::reverse::guess` tries one level per bit last: nearly any signal can be read that way.
 
 ## [1.2.0] - 2026-12-22
 
