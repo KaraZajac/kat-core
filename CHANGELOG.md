@@ -3,6 +3,15 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.2.1] - 2026-12-22
+
+### Fixed
+
+- `lines`: where a decoder reports other bits than are sent (Mazda V1 and V2, Honda V0, VAG Polo and others), the bits
+  as sent could be those of the wake-up before the frame.
+- `lines`: Honda V1, Chrysler V0, Volvo S40, Subaru V2 and a few more read their pulses in a way of their own; their
+  frames' bits are found and have their places now.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added

@@ -594,7 +594,7 @@ fn tone(burst: &[StoredLevelDuration]) -> usize {
 }
 
 /// The border between short and long among lengths of one kind.
-fn border(mut us: Vec<f64>) -> Option<f64> {
+pub(crate) fn border(mut us: Vec<f64>) -> Option<f64> {
     us.sort_by(f64::total_cmp);
     if us.len() < 4 {
         return None;

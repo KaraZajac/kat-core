@@ -5,6 +5,7 @@
 //! bits in what it read. When it finds them, the bits it returns are the decoder's, bit for bit;
 //! when it does not (a protocol whose reported data is descrambled, say), they are the bits as sent.
 
+use crate::analysis::reverse::border;
 use crate::capture::ModulationType as Coding;
 use crate::protocols::{DecodedSignal, ProtocolTiming};
 use crate::radio::LevelDuration;
@@ -63,8 +64,10 @@ impl Line {
 
 /// A run shorter than this is not worth showing.
 const MIN_RUN: usize = 8;
-/// Fewer bits than this can stand anywhere by chance: they do not place a frame.
+/// Fewer bits than this can stand anywhere by chance: they do not place a frame. In another line coding than the
+/// protocol's it takes more.
 const MIN_NEEDLE: usize = 10;
+const SURE_NEEDLE: usize = 24;
 
 /// Read the frame that `signal` was decoded from out of `pulses` (which begin at `start_us`). None:
 /// nothing in them reads as a run of bits, or the line coding has no reader here.
@@ -79,12 +82,39 @@ pub fn read(
         Coding::Manchester => manchester(pulses, start_us, timing, false),
         Coding::DifferentialManchester => manchester(pulses, start_us, timing, true),
         Coding::Pwm => pwm(pulses, start_us, timing),
-        _ => return None,
+        _ => Vec::new(),
     };
     let needles = needles(signal);
-    // The frame ends the pulses, so the last place that holds its bits is the frame.
+    if let Some(line) = find(&runs, &needles, 0) {
+        return Some(line);
+    }
+    // Some decoders read their pulses in a way of their own. Where so many bits are found, they are the frame's.
+    let others: [&dyn Fn() -> Vec<Vec<Symbol>>; 5] = [
+        &|| manchester(pulses, start_us, timing, false),
+        &|| manchester(pulses, start_us, timing, true),
+        &|| pwm(pulses, start_us, timing),
+        &|| widths(pulses, start_us, true),
+        &|| widths(pulses, start_us, false),
+    ];
+    if let Some(line) = others.iter().find_map(|read| find(&read(), &needles, SURE_NEEDLE)) {
+        return Some(line);
+    }
+    // Behind a preamble of one bit value, if there is one. That can be a run of its own and longer than the data: the
+    // run with the most bits after it is the frame.
+    // (Its first bits can be cut wrongly.)
+    let same = |run: &[Symbol], from: usize| run.get(from).map_or(0, |f| run[from..].iter().take_while(|s| s.bit == f.bit).count());
+    let lead = |run: &[Symbol]| (0..3).filter(|&k| same(run, k) >= MIN_RUN).map(|k| k + same(run, k)).max().unwrap_or(0);
+    let run = runs.into_iter().rev().filter(|r| r.len() >= MIN_RUN).max_by_key(|r| (r.len() - lead(r), r.len()))?;
+    let first = Some(lead(&run)).filter(|n| run.len() - n >= MIN_RUN).unwrap_or(0);
+    let count = run.len() - first;
+    Some(Line { symbols: run, first, count, matched: false })
+}
+
+/// The frame, where one of `needles` with at least `least` bits is in one of the runs. The frame ends the pulses, so the
+/// last place that holds its bits is it.
+fn find(runs: &[Vec<Symbol>], needles: &[(Vec<bool>, usize)], least: usize) -> Option<Line> {
     for run in runs.iter().rev() {
-        for (needle, count) in &needles {
+        for (needle, count) in needles.iter().filter(|n| n.0.len() >= least) {
             for inverted in [false, true] {
                 let Some(first) = rfind(run, needle, inverted) else { continue };
                 let symbols: Vec<Symbol> = run.iter().map(|s| Symbol { bit: s.bit != inverted, ..*s }).collect();
@@ -93,12 +123,7 @@ pub fn read(
             }
         }
     }
-    let run = runs.into_iter().rev().max_by_key(Vec::len).filter(|r| r.len() >= MIN_RUN)?;
-    // Behind a preamble of one bit value, if there is one.
-    let same = run.iter().take_while(|s| s.bit == run[0].bit).count();
-    let first = if same >= MIN_RUN && run.len() - same >= MIN_RUN { same } else { 0 };
-    let count = run.len() - first;
-    Some(Line { symbols: run, first, count, matched: false })
+    None
 }
 
 /// The bit patterns that would show where the frame is, with the frame's length: the decode's data
@@ -239,6 +264,41 @@ fn pwm(pulses: &[LevelDuration], start_us: u64, timing: &ProtocolTiming) -> Vec<
     out
 }
 
+/// Pulse width coding in which only the carrier pulses tell the bit (`carrier`), or only the pauses behind them, and what
+/// stands beside them is always about as long.
+fn widths(pulses: &[LevelDuration], start_us: u64, carrier: bool) -> Vec<Vec<Symbol>> {
+    let of = |level: bool| -> Vec<f64> { pulses.iter().filter(|p| p.level == level).map(|p| f64::from(p.duration_us)).collect() };
+    let mut beside = of(!carrier);
+    beside.sort_by(f64::total_cmp);
+    let (Some(border), Some(usual)) = (border(of(carrier)), beside.get(beside.len() / 2)) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut run: Vec<Symbol> = Vec::new();
+    let mut at = start_us;
+    for (i, p) in pulses.iter().enumerate() {
+        let (from, us) = (at, u64::from(p.duration_us));
+        at += us;
+        if !p.level {
+            continue;
+        }
+        let pause = pulses.get(i + 1).map_or(u64::MAX, |g| u64::from(g.duration_us));
+        let (told, other) = if carrier { (us, pause) } else { (pause, us) };
+        let (told, other) = (told as f64, other as f64);
+        // The pause behind the last pulse runs into the gap.
+        let ends = other > 1.6 * usual;
+        if told > 2.7 * border || told < 0.2 * border || (ends && !carrier) {
+            out.extend(Some(std::mem::take(&mut run)).filter(|r| r.len() >= MIN_RUN));
+            continue;
+        }
+        let end_us = from + us + if ends { *usual as u64 } else { pause };
+        run.push(Symbol { start_us: from, end_us, bit: told > border });
+        if ends {
+            out.extend(Some(std::mem::take(&mut run)).filter(|r| r.len() >= MIN_RUN));
+        }
+    }
+    out.extend(Some(run).filter(|r| r.len() >= MIN_RUN));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +408,28 @@ mod tests {
         assert_eq!(line.bytes().iter().map(|b| b.value).collect::<Vec<_>>(), [0x9C, 0x3A]);
     }
 
+    /// Only the pulse, or only the pause behind it, tells the bit; what stands beside it is always long.
+    #[test]
+    fn one_of_the_two_tells_the_bit() {
+        let timing = ProtocolTiming { te_short: 300, te_long: 3_400, te_delta: 150, min_count_bit: 64 };
+        let data = 0x2D37_6746_E42A_3386u64;
+        for carrier in [true, false] {
+            let mut pulses: Vec<LevelDuration> = [LevelDuration::new(true, 300), LevelDuration::new(false, 3_700)].repeat(24);
+            pulses.extend([LevelDuration::new(true, 300), LevelDuration::new(false, 15_900)]);
+            for i in (0..64).rev() {
+                let one = data >> i & 1 == 1;
+                let (on, off) = if carrier { (if one { 600 } else { 300 }, 3_700) } else { (300, if one { 3_400 } else { 1_700 }) };
+                pulses.extend([LevelDuration::new(true, on), LevelDuration::new(false, off)]);
+            }
+            pulses.push(LevelDuration::new(true, 300));
+            pulses.push(LevelDuration::new(false, 15_900));
+            let line = read(&pulses, 0, Coding::Pwm, &timing, &signal(data, 64)).unwrap();
+            assert!(line.matched && line.frame().windows(2).all(|w| w[0].end_us == w[1].start_us));
+            assert_eq!(line.bytes().iter().fold(0u64, |v, b| (v << 8) | u64::from(b.value)), data);
+            assert_eq!(line.frame()[0].start_us, 24 * 4_000 + 16_200);
+        }
+    }
+
     /// A frame whose bits are not in the signal still gives the bits as sent, and says so.
     #[test]
     fn bits_as_sent_when_the_decoder_reports_others() {
@@ -357,5 +439,19 @@ mod tests {
         assert!(!line.matched);
         assert_eq!(line.frame().len() + line.first, line.symbols.len());
         assert!(read(&[], 0, Coding::Manchester, &TIMING, &signal(1, 64)).is_none());
+    }
+
+    /// A wake-up that is longer than the frame, with a pause between them, is not taken for it.
+    #[test]
+    fn the_frame_is_not_the_wake_up() {
+        let mut pulses = wire(&manchester_halves(u64::MAX, 60), 250, 0);
+        pulses.last_mut().unwrap().duration_us += 3_000;
+        pulses.extend(wire(&manchester_halves(0x91A7_E52C, 32), 250, 0));
+        let line = read(&pulses, 0, Coding::Manchester, &TIMING, &signal(0x1234_5678_9ABC, 48)).unwrap();
+        assert!(!line.matched);
+        assert_eq!(line.bytes().iter().map(|b| b.value).collect::<Vec<_>>(), [0x91, 0xA7, 0xE5, 0x2C]);
+        // With nothing but a wake-up, that is what there is.
+        let line = read(&wire(&manchester_halves(u64::MAX, 60), 250, 0), 0, Coding::Manchester, &TIMING, &signal(1, 48)).unwrap();
+        assert_eq!(line.frame().len(), 60);
     }
 }
