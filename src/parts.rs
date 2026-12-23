@@ -390,6 +390,20 @@ pub fn slices(rec: &Recording, parts: &[Part], of: &[usize], pause_us: u32) -> V
             }
         }
     }
+    // Far shorter than every piece of the frames a decoder read here, another piece is no copy of them: it is a wake-up,
+    // or the signal of another sender. Where there are many of those, the bits would be lined up by them.
+    let read = |s: &Slice| {
+        let mut frames = parts[s.part].copies.iter().filter_map(|c| c.frame).map(|f| &rec.frames[f].pulses);
+        frames.any(|f| f.start < s.pulses.end && f.end > s.pulses.start)
+    };
+    let own: Vec<bool> = out.iter().map(read).collect();
+    let least = out.iter().zip(&own).filter(|(_, own)| **own).map(|(s, _)| s.pulses.len()).min().unwrap_or(0) / 3;
+    let other: Vec<bool> = out.iter().zip(&own).map(|(s, own)| !own && s.pulses.len() < least).collect();
+    let many = |of: &[bool]| of.iter().filter(|o| **o).count();
+    if many(&other) * 2 >= many(&own) {
+        let mut other = other.into_iter();
+        out.retain(|_| other.next() == Some(false));
+    }
     out
 }
 
@@ -832,6 +846,28 @@ mod tests {
             let copy = Copy { pulses: 0..raw.len() - 1, frame: None };
             assert_eq!(slices(&rec, &[Part { copies: vec![copy], ..part.clone() }], &[0], 5_000), vec![Slice { part: 0, pulses: 0..raw.len() - 1 }]);
         }
+    }
+
+    /// Beside each press of this remote there are more short bursts of another kind than copies of its frame, which has 64
+    /// bits: the bits are lined up by the frame. In a recording with few of them nothing is left out.
+    #[test]
+    fn what_is_far_shorter_than_the_frames_does_not_line_them_up() {
+        let read = |file: &str| {
+            let rec = library(file)?;
+            let all = parts(&rec);
+            let of = kinds(&rec, &all).remove(0);
+            let slices = slices(&rec, &all, &of, usual_pause(&rec, &all, &of));
+            let bursts: Vec<reverse::Burst> = slices.iter().map(|s| reverse::Burst { pulses: stored(&rec, s.pulses.clone()), press: s.part }).collect();
+            let clock = measure(&rec, &all[of[0]]).clock.map(|c| (c.tick_us, c.skew_us));
+            let rules = rules(&rec, &all, &of, &bursts, clock)?;
+            let slices = cut_repeats(&rec, slices, &rules);
+            let bursts: Vec<reverse::Burst> = slices.iter().map(|s| reverse::Burst { pulses: stored(&rec, s.pulses.clone()), press: s.part }).collect();
+            Some((slices.iter().map(|s| s.pulses.len()).min().unwrap(), reverse::read(&bursts, &rules).columns))
+        };
+        let Some((shortest, columns)) = read("bmw/more/bmw_x20_lock.sub") else { return };
+        assert!(shortest > 60 && columns == 64, "{shortest} pulses, {columns} columns");
+        let (shortest, columns) = read("bmw/more/mini_k1_20lock.sub").unwrap();
+        assert!(shortest < 40 && columns >= 80, "{shortest} pulses, {columns} columns");
     }
 
     #[test]

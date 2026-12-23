@@ -208,6 +208,24 @@ fn whole(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, usize)> {
     bits
 }
 
+/// A wake-up is one value from end to end, and in Manchester code it can be read as either: that depends on the half bit
+/// the reading began with. Where the bursts have both, all get the value that most have; they were not lined up else.
+fn one_wake_up(rows: &mut [Vec<(Bit, usize)>]) {
+    // Its value, where it begins, behind a damaged bit or two, and how long it is.
+    let wake_up = |row: &Vec<(Bit, usize)>| {
+        let from = |i: usize| row.get(i)?.0.map(|v| (v, i, row[i..].iter().take_while(|b| b.0 == Some(v)).count()));
+        (0..4).filter_map(from).max_by_key(|w| w.2).filter(|w| w.2 >= 2 * WAKE_UP)
+    };
+    let all: Vec<Option<(bool, usize, usize)>> = rows.iter().map(wake_up).collect();
+    let ones = all.iter().flatten().filter(|w| w.0).count();
+    let most = ones * 2 > all.iter().flatten().count();
+    for (row, w) in rows.iter_mut().zip(all) {
+        if let Some((_, i, n)) = w.filter(|w| w.0 != most) {
+            row[i..i + n].iter_mut().for_each(|b| b.0 = Some(most));
+        }
+    }
+}
+
 /// Every bit of a burst by the rules, with where it begins and ends (µs from the beginning of the burst). The half of a bit
 /// that is only silence, before the burst or after it, counts too.
 pub fn places(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, f64, f64)> {
@@ -430,7 +448,10 @@ fn offsets(rows: &[Vec<(Bit, usize)>], presses: &[usize], line_up: LineUp) -> Ve
 
 /// Read bursts by the rules, and line them up.
 pub fn read(bursts: &[Burst], r: &Rules) -> Table {
-    let rows: Vec<Vec<(Bit, usize)>> = bursts.iter().map(|b| whole(&b.pulses, r)).collect();
+    let mut rows: Vec<Vec<(Bit, usize)>> = bursts.iter().map(|b| whole(&b.pulses, r)).collect();
+    if r.code == Code::Manchester {
+        one_wake_up(&mut rows);
+    }
     let presses: Vec<usize> = bursts.iter().map(|b| b.press).collect();
     let mut offsets = offsets(&rows, &presses, r.line_up);
     let least = offsets.iter().zip(&rows).filter(|(_, r)| !r.is_empty()).map(|(o, _)| *o).min().unwrap_or(0);
@@ -1464,6 +1485,33 @@ mod tests {
             assert_eq!(values(&row.bits), bits(DATA[b.press] | 1 << 47 | 1, 48), "{r:?}");
         }
         written_is_read(&all, &r);
+    }
+
+    /// A long wake-up reads as ones or as zeros, by the half bit the reading began with: the data behind it stands in the
+    /// same columns all the same. What is no wake-up stays as it was read.
+    #[test]
+    fn a_wake_up_is_one_whichever_half_it_was_read_from() {
+        let data = |n: u64| (0..60).map(move |i| Some(if (20..44).contains(&i) { 0x5A_3C71u32 >> (i - 20) & 1 == 1 } else { (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> i) & 1 == 1 }));
+        let row = |wake: bool, long: usize, n: u64| -> Vec<(Bit, usize)> {
+            let mark = wake.then_some(None);
+            let bits: Vec<Bit> = std::iter::repeat_n(Some(wake), long).chain(mark).chain([Some(!wake && n > 99)]).chain(data(n)).collect();
+            bits.into_iter().enumerate().map(|(i, b)| (b, i)).collect()
+        };
+        let mut rows = vec![row(false, 41, 1), row(true, 40, 2), row(false, 41, 3), row(false, 43, 4), row(true, 39, 5)];
+        let before = rows.clone();
+        one_wake_up(&mut rows);
+        assert_eq!([&rows[0], &rows[2], &rows[3]], [&before[0], &before[2], &before[3]]);
+        for (i, long) in [(1, 40), (4, 39)] {
+            assert!(rows[i][..long].iter().all(|b| b.0 == Some(false)) && rows[i][long..] == before[i][long..], "row {i}");
+        }
+        let o = offsets(&rows, &[0, 1, 2, 3, 4], LineUp::Shared);
+        let ends: Vec<isize> = o.iter().zip(&rows).map(|(o, r)| o + r.len() as isize).collect();
+        assert!(ends.iter().all(|e| *e == ends[0]), "{ends:?}");
+        // Short runs are data.
+        let mut short = vec![row(false, 15, 1), row(true, 15, 2)];
+        let as_read = short.clone();
+        one_wake_up(&mut short);
+        assert_eq!(short, as_read);
     }
 
     /// Wake-ups of different lengths, and a burst whose beginning was missed: the data still stands in line.
