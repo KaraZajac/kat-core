@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 const BURST_GAP_US: u32 = 8_000;
 /// Frames of one button press follow each other within this time (µs).
 const PRESS_GAP_US: u64 = 700_000;
+/// A copy that came in damaged is this near to the ones beside it (µs).
+const COPY_GAP_US: u64 = 100_000;
 /// The longest pause inside a frame, between its preamble or sync and its data (µs).
 const INNER_GAP_US: u32 = 5_000;
 /// A pause longer than this (µs) at either end of a received burst is the silence around it.
@@ -113,7 +115,8 @@ impl Frame {
         }
     }
 
-    fn same_press(&self, next: &Frame) -> bool {
+    /// Whether both are the same code of the same remote.
+    fn same_code(&self, next: &Frame) -> bool {
         let rolling = match (self.signal.counter, next.signal.counter) {
             (Some(a), Some(b)) => a == b,
             _ => self.signal.data == next.signal.data && self.signal.extra == next.signal.extra,
@@ -122,7 +125,10 @@ impl Frame {
             && self.signal.serial == next.signal.serial
             && self.signal.button == next.signal.button
             && rolling
-            && next.start_us.saturating_sub(self.end_us) < PRESS_GAP_US
+    }
+
+    fn failed(&self) -> bool {
+        self.check == Some(false)
     }
 }
 
@@ -807,14 +813,25 @@ impl Recording {
     /// Count frame `i` to the press it belongs to, or to a new one.
     fn group(&mut self, i: usize) {
         let f = &self.frames[i];
+        let since = |p: &Press| f.start_us.saturating_sub(p.end_us);
+        // The last copy of a press, and the last one that did not come in damaged.
+        let last = |p: &Press| p.frames.last().map(|&n| &self.frames[n]);
+        let whole = |p: &Press| p.frames.iter().rev().map(|&n| &self.frames[n]).find(|c| !c.failed());
+        // The copies of a press are the same code.
+        let same = |p: &Press| since(p) < PRESS_GAP_US && [last(p), whole(p)].into_iter().flatten().any(|c| c.same_code(f));
+        // A damaged copy reads as another code, or as another remote. Its check tells that it is neither: it belongs to
+        // the copies it stands beside.
+        let beside = |p: &Press| since(p) < COPY_GAP_US && last(p).is_some_and(|c| c.protocol == f.protocol) && (f.failed() || whole(p).is_none());
         // Another remote, or a copy read wrong, can stand between two copies.
-        let mut recent = self.presses.iter_mut().rev().take(8);
-        match recent.find(|p| p.frames.last().is_some_and(|&n| self.frames[n].same_press(f))) {
+        let recent = || (0..self.presses.len()).rev().take(8);
+        let press = recent().find(|&k| same(&self.presses[k])).or_else(|| recent().find(|&k| beside(&self.presses[k])));
+        let (start_us, end_us) = (f.start_us, f.end_us);
+        match press.map(|k| &mut self.presses[k]) {
             Some(p) => {
                 p.frames.push(i);
-                p.end_us = f.end_us;
+                p.end_us = p.end_us.max(end_us);
             }
-            None => self.presses.push(Press { frames: vec![i], start_us: f.start_us, end_us: f.end_us }),
+            None => self.presses.push(Press { frames: vec![i], start_us, end_us }),
         }
     }
 
@@ -1008,6 +1025,36 @@ mod tests {
         assert_eq!(shown(&[fails, none, none]), Some(1));
         assert_eq!(shown(&[fails, fails]), Some(0));
         assert_eq!(Recording::for_tests(&[-50_000, 400]).press_copy(0), None);
+    }
+
+    /// A copy that came in damaged is counted to the press it stands in, whatever it reads as: it is no press and no
+    /// remote of its own.
+    #[test]
+    fn a_damaged_copy_is_no_press_of_its_own() {
+        // Frames of 40 ms: the remote, its counter, whether the check holds, and the time (ms).
+        let pressed = |frames: &[(u32, u16, Option<bool>, u64)]| {
+            let mut r = Recording::for_tests(&[-50_000, 400]);
+            for (i, &(remote, counter, check, ms)) in frames.iter().enumerate() {
+                let mut signal = DecodedSignal::new(u64::from(remote) << 16 | u64::from(counter), 64);
+                (signal.serial, signal.counter) = (Some(remote), Some(counter));
+                let (start_us, end_us) = (ms * 1000, ms * 1000 + 40_000);
+                r.frames.push(Frame { protocol: "BMW/Mini V3".into(), signal, button: None, check, pulses: 0..0, start_us, end_us });
+                r.group(i);
+            }
+            let shown: Vec<(usize, u16)> = (0..r.presses.len()).map(|i| (r.presses[i].frames.len(), r.press_frame(i).unwrap().signal.counter.unwrap())).collect();
+            (shown, r.remotes().len())
+        };
+        let (holds, fails) = (Some(true), Some(false));
+        // Between two whole copies, before the first, behind the last; also several.
+        assert_eq!(pressed(&[(1, 7, holds, 0), (9, 5, fails, 50), (1, 7, holds, 100)]), (vec![(3, 7)], 1));
+        assert_eq!(pressed(&[(9, 5, fails, 0), (8, 4, fails, 50), (1, 7, holds, 100), (1, 7, holds, 150)]), (vec![(4, 7)], 1));
+        assert_eq!(pressed(&[(1, 7, holds, 0), (1, 5, fails, 50), (1, 4, fails, 100)]), (vec![(3, 7)], 1));
+        // The next press follows at once, with a damaged copy between them.
+        assert_eq!(pressed(&[(1, 7, holds, 0), (9, 5, fails, 50), (1, 8, holds, 100), (1, 8, holds, 150)]), (vec![(2, 7), (2, 8)], 1));
+        // Further away it is a signal that failed, and stays one; so do those of a protocol without a check.
+        assert_eq!(pressed(&[(1, 7, holds, 0), (9, 5, fails, 200)]), (vec![(1, 7), (1, 5)], 2));
+        assert_eq!(pressed(&[(9, 5, fails, 0), (9, 5, fails, 300), (9, 5, fails, 600)]), (vec![(3, 5)], 1));
+        assert_eq!(pressed(&[(1, 7, None, 0), (9, 5, None, 50), (1, 7, None, 100)]), (vec![(2, 7), (1, 5)], 2));
     }
 
     fn sub_file(name: &str, raw: &[i64]) -> Recording {

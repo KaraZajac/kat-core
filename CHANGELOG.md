@@ -3,6 +3,18 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.5.1] - 2026-12-23
+
+### Fixed
+
+- **BMW FZV: almost half of all presses were not read.** A frame whose last bit is a 0 ends low, and its last half bit
+  runs into the pause behind it. The decoder did not count that half, had 63 bits and dropped the frame. Of the 160
+  presses in the five recordings it read 85; now it reads every one, 700 frames, and all of them hold their check.
+- BMW FZV: a frame that comes once is read, if its check holds. The trunk button of one car sends its code again with the
+  check turned over, most likely when it is let go, and often only once. That frame is called "Release".
+- `recording`: a damaged copy is counted to the press it stands in. It read as another code or another remote, and so was a
+  press, or a remote, of its own.
+
 ## [1.5.0] - 2026-12-23
 
 ### Added

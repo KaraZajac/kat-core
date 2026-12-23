@@ -1,10 +1,10 @@
 bmw/more/2004_bmwe60_868_fm_cl.sub | 868350000 | BMW/Mini V3 | x61 | 7 distinct | fnv=36D137C17D0014F9
-bmw/more/bmw_fzv_40_close_clean.sub | 433920000 | BMW FZV | x44 | 22 distinct | fnv=DB9A675E46D99001
-bmw/more/bmw_fzv_40_open_clean.sub | 433920000 | BMW FZV | x40 | 20 distinct | fnv=3098673AAA0762E1
-bmw/more/bmw_fzv_40_trunk_clean.sub | 433920000 | BMW FZV | x46 | 23 distinct | fnv=5614657E2B2C32E5
+bmw/more/bmw_fzv_40_close_clean.sub | 433920000 | BMW FZV | x160 | 40 distinct | fnv=EC8B4EBAE28ACCD5
+bmw/more/bmw_fzv_40_open_clean.sub | 433920000 | BMW FZV | x161 | 40 distinct | fnv=828FD9B8582D12A9
+bmw/more/bmw_fzv_40_trunk_clean.sub | 433920000 | BMW FZV | x160 | 40 distinct | fnv=2B02433E0D0A2B3D
 bmw/more/bmw_working.sub | 433139465 | BMW | x173 | 44 distinct | fnv=B33AC07B54BC418C
-bmw/more/bmw_x20_lock.sub | 433920000 | BMW FZV | x12 | 6 distinct | fnv=69DDA1389A736CED
-bmw/more/bmw_x20_trunk.sub | 433920000 | BMW FZV | x26 | 14 distinct | fnv=6E8748A174F83541
+bmw/more/bmw_x20_lock.sub | 433920000 | BMW FZV | x92 | 20 distinct | fnv=02A22BC8469547B1
+bmw/more/bmw_x20_trunk.sub | 433920000 | BMW FZV | x127 | 40 distinct | fnv=B322812F7265B7C2
 bmw/more/mini.sub | 434190000 | BMW/Mini V3 | x124 | 32 distinct | fnv=B52FAC8A2E89AD43
 bmw/more/mini_k1_20lock.sub | 434190000 | BMW/Mini V3 | x234 | 42 distinct | fnv=5007A7794B6B48A6
 bmw/more/mini_k1_20trunk.sub | 434190000 | BMW/Mini V3 | x182 | 47 distinct | fnv=B41DE19D2320165D

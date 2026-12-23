@@ -10,10 +10,12 @@
 //! (registered ahead of Nissan V0) on a far stronger gate.
 //!
 //! **Air format** (AM, 315 / 433.92 MHz): each pulse is 1 or 2 half-bit samples of its level by its
-//! length (320..=700 µs → 1, 800..=1230 → 2; te 500 / 1000, delta ~200). Any other duration — in
-//! particular the ~2470 µs LOW between copies — ends the burst. Stateless differential Manchester
-//! over the half-bit stream (as Nissan V0): two differing samples make a bit (0,1 → 1; 1,0 → 0) and
-//! advance two, two equal samples slip by one.
+//! length (320..=700 µs → 1, 800..=1230 → 2; te 500 / 1000, delta ~200). Any other duration, as the
+//! 1950 µs LOW between copies, ends the burst. Stateless differential Manchester over the half-bit
+//! stream (as Nissan V0): two differing samples make a bit (0,1 → 1; 1,0 → 0) and advance two, two
+//! equal samples slip by one. A frame that ends with a 0 ends low, and the pause (2450 µs then)
+//! holds its last half bit. (Until kat-core 1.5.1 that half was not counted: such a frame had 63 bits
+//! and was dropped, and with it 75 of the 160 presses recorded. Every frame ever listed ended in 1.)
 //!
 //! **Frame** (64 bits, MSB first): `30 | e1 e2 e3 e4 e5 | id | check`.
 //! - Byte 0 is the constant sync **0x30**.
@@ -21,21 +23,25 @@
 //!   constant across every press and button of a car, so it identifies the fob/car.
 //! - Bytes 1..5 are a **40-bit encrypted rolling code**: full-entropy, changing every press, with no
 //!   cleartext counter. KAT is replay-only here.
-//! - Byte 7 is a **check**: the sum of the seven bytes before it, plus 6. It holds in all 168 frames
-//!   of the five recordings (85 different ones, both cars). In 4 of them the byte is sent with every bit
-//!   turned over: all in one recording, and each of those signals was read once, where every other one
-//!   was read two or three times. What it says is not known. (CRC-8 sweeps had found nothing, and byte
+//! - Byte 7 is a **check**: the sum of the seven bytes before it, plus 6. It holds in all 700 frames
+//!   of the five recordings (180 different ones, both cars). (CRC-8 sweeps had found nothing, and byte
 //!   7 was taken for a part of the rolling code.)
 //!
-//! **Gate (repeat-confirmation).** A fob sends each frame ~4 times (copies separated by the ~2470 µs
-//! gap). The decoder reports a frame only once it has seen the **same 64-bit frame twice**, which
-//! makes a false positive need an identical 64-bit frame in two separate bursts (≈2⁻⁶⁴ for noise) —
-//! far stronger than Nissan V0's single-shot 12-bit lock. An unconfirmed frame (seen once) is
-//! dropped, and further copies of a reported frame are de-duplicated until [`reset`]. The check is
-//! not part of the gate: a frame that came twice and fails it is reported as failed.
+//! **Release.** In the recording of one car's trunk button each of the 20 presses sends its code 4 to 6
+//! times, and 0.1 to 0.6 s later once or twice more with every bit of the check turned over. That is
+//! most likely sent when the button is let go: the time between them differs from press to press. (The
+//! lock button of that car and the other car's buttons send no such frame.)
+//!
+//! **Gate.** A burst that is one frame from end to end, with its sync byte and a check that holds, is
+//! reported at once: the release is often sent only once. Any other frame is reported only once the
+//! decoder has seen the **same 64-bit frame twice**, a fob sending each about 4 times: one that fails
+//! its check (then reported as failed), or one inside a longer burst. That is far stronger than
+//! Nissan V0's single-shot 12-bit lock. Further copies of a reported frame are de-duplicated until
+//! [`reset`].
 //!
 //! **DecodedSignal**: `data` = the 64-bit frame, `data_count_bit` = 64, `serial` = the `id` byte,
-//! `button` / `counter` = None (encrypted), `crc_valid` = the check in byte 7. Decode-only.
+//! `button` / `counter` = None (encrypted; the release has button 0), `crc_valid` = the check in byte 7.
+//! Decode-only.
 
 use super::{DecodedSignal, ProtocolDecoder, ProtocolTiming};
 use crate::radio::demodulator::LevelDuration;
@@ -53,7 +59,7 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     encryption: "Rolling Code",
     make: "BMW",
     category: Category::Vehicle,
-    buttons: None,
+    buttons: Some(|_, code| (code == 0).then_some("Release")),
     presets: &[&AM650],
 };
 
@@ -82,8 +88,17 @@ impl BmwFzvDecoder {
         Self { hb: [0; HB_MAX], hb_len: 0, pending: None, reported: None }
     }
 
+    fn half_bits(&mut self, level: bool, n: usize) {
+        for _ in 0..n {
+            if self.hb_len < HB_MAX {
+                self.hb[self.hb_len] = u8::from(level);
+                self.hb_len += 1;
+            }
+        }
+    }
+
     /// Differential-Manchester decode of the half-bit buffer, then find the `0x30` frame and apply
-    /// the repeat-confirmation gate.
+    /// the gate.
     fn process(&mut self) -> Option<DecodedSignal> {
         let n = self.hb_len;
         self.hb_len = 0;
@@ -107,15 +122,18 @@ impl BmwFzvDecoder {
             .take_while(|p| p + DATA_BITS <= nbits)
             .find(|&p| bits[p..p + 8] == SYNC)?;
         let data = bits[found..found + DATA_BITS].iter().fold(0u64, |a, &b| (a << 1) | u64::from(b));
-        self.confirm(data)
+        // A burst that is one frame from end to end, with a check that holds, needs no second copy.
+        let whole = nbits <= DATA_BITS + 1 && check(data) != Check::Fails;
+        self.confirm(data, whole)
     }
 
-    /// Report a frame only on its second sighting; de-dup the copies of a reported frame.
-    fn confirm(&mut self, data: u64) -> Option<DecodedSignal> {
+    /// Report a frame at once when it is `whole`, else on its second sighting; de-dup the copies of a
+    /// reported frame.
+    fn confirm(&mut self, data: u64, whole: bool) -> Option<DecodedSignal> {
         if self.reported == Some(data) {
             return None; // another copy of the frame already reported
         }
-        if self.pending == Some(data) {
+        if whole || self.pending == Some(data) {
             self.pending = None;
             self.reported = Some(data);
             return Some(signal(data));
@@ -125,20 +143,33 @@ impl BmwFzvDecoder {
     }
 }
 
-/// Whether byte 7 is the sum of the seven bytes before it plus 6, or that with every bit turned over.
-fn check_holds(data: u64) -> bool {
+/// What byte 7 says of a frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    /// It is the sum of the seven bytes before it plus 6.
+    Holds,
+    /// It is that sum with every bit turned over: the button was let go.
+    Release,
+    Fails,
+}
+
+fn check(data: u64) -> Check {
     let b = data.to_be_bytes();
     let sum = b[..7].iter().fold(6u8, |sum, v| sum.wrapping_add(*v));
-    b[7] == sum || b[7] == !sum
+    match b[7] {
+        v if v == sum => Check::Holds,
+        v if v == !sum => Check::Release,
+        _ => Check::Fails,
+    }
 }
 
 /// A decode of the 64-bit frame: `serial` = the per-car `id` byte (byte 6); bytes 1..5 are encrypted.
 fn signal(data: u64) -> DecodedSignal {
     DecodedSignal {
         serial: Some(((data >> 8) & 0xFF) as u32),
-        button: None,
+        button: (check(data) == Check::Release).then_some(0),
         counter: None,
-        crc_valid: check_holds(data),
+        crc_valid: check(data) != Check::Fails,
         data,
         data_count_bit: DATA_BITS,
         encoder_capable: false,
@@ -176,14 +207,14 @@ impl ProtocolDecoder for BmwFzvDecoder {
         let nh = match duration {
             320..=700 => 1,
             800..=1230 => 2,
+            // The pause: the last half bit of a frame that ends with a 0 is low too, and is part of it.
+            1231.. if !level => {
+                self.half_bits(false, 1);
+                return self.process();
+            }
             _ => return self.process(),
         };
-        for _ in 0..nh {
-            if self.hb_len < HB_MAX {
-                self.hb[self.hb_len] = u8::from(level);
-                self.hb_len += 1;
-            }
-        }
+        self.half_bits(level, nh);
         if self.hb_len >= HB_CAP {
             return self.process();
         }
@@ -245,6 +276,77 @@ mod tests {
         assert!(r[0].crc_valid);
         assert!(r[0].button.is_none() && r[0].counter.is_none());
         dump_sub("bmw_fzv_ok", 433_920_000, PRESET, &burst(REAL, 4));
+    }
+
+    /// A frame as a real fob sends it: 64 bits and nothing before them, then the pause, which holds the
+    /// last half bit when that is low.
+    fn real_copy(frame: u64) -> Vec<Pulse> {
+        let mut p: Vec<Pulse> = Vec::new();
+        for b in bits_of(frame, 64) {
+            push(&mut p, b == 0, 500);
+            push(&mut p, b != 0, 500);
+        }
+        push(&mut p, false, 1950);
+        p
+    }
+
+    /// Every copy is read whether its last bit is a 1 or a 0, and one is enough when its check holds.
+    #[test]
+    fn a_whole_copy_is_read_whatever_its_last_bit() {
+        for frame in [REAL, 0x303E_F656_089B_2588, 0x30DB_D08E_9496_25BE, 0x30B3_0FF9_44B0_250A] {
+            assert_eq!(real_copy(frame).last(), Some(&(false, if frame & 1 == 1 { 1950 } else { 2450 })));
+            let one = run(&real_copy(frame));
+            assert_eq!((one.len(), one[0].data, one[0].crc_valid, one[0].button), (1, frame, true, None), "{frame:016X}");
+            // The registry resets the decoder after each: every copy is a frame.
+            let mut d = BmwFzvDecoder::new();
+            let press: Vec<Pulse> = (0..4).flat_map(|_| real_copy(frame)).collect();
+            let read = press.iter().filter_map(|&(l, us)| d.feed(l, us).inspect(|_| d.reset())).count();
+            assert_eq!(read, 4, "{frame:016X}");
+            // Damaged, it takes a second copy to be listed, as failed.
+            let damaged = frame ^ 0x0100_0000;
+            assert!(run(&real_copy(damaged)).is_empty());
+            let twice: Vec<Pulse> = (0..2).flat_map(|_| real_copy(damaged)).collect();
+            assert!(run(&twice).len() == 1 && !run(&twice)[0].crc_valid);
+        }
+    }
+
+    /// The code of a trunk press, and the same with its check turned over when the button is let go.
+    #[test]
+    fn the_release() {
+        let name = |d: &DecodedSignal| d.button.and_then(|b| crate::protocols::native_button_name(NAME, b));
+        let (press, release) = (run(&real_copy(0x30B3_0FF9_44B0_250A)).remove(0), run(&real_copy(0x30B3_0FF9_44B0_25F5)).remove(0));
+        assert_eq!((press.crc_valid, press.button, name(&press)), (true, None, None));
+        assert_eq!((release.crc_valid, release.button, name(&release)), (true, Some(0), Some("Release")));
+        assert_eq!(press.data >> 8, release.data >> 8);
+    }
+
+    /// The recordings: 40 presses of each of one car's three buttons, 20 of each of the other's two, every
+    /// one read, and the releases of the trunk.
+    #[test]
+    fn the_recordings_are_read_to_the_last_press() {
+        for (file, presses, releases) in [
+            ("bmw_fzv_40_close_clean", 40, 0),
+            ("bmw_fzv_40_open_clean", 40, 0),
+            ("bmw_fzv_40_trunk_clean", 40, 0),
+            ("bmw_x20_lock", 20, 0),
+            ("bmw_x20_trunk", 20, 20),
+        ] {
+            let path = std::path::Path::new("IMPORTS/bmw/more").join(format!("{file}.sub"));
+            if !path.is_file() {
+                eprintln!("Skip: IMPORTS not found (run from crate root)");
+                return;
+            }
+            let sub = crate::export::flipper::import_sub(&path).unwrap();
+            let mut d = BmwFzvDecoder::new();
+            let read: Vec<DecodedSignal> = sub.pairs.iter().filter_map(|p| d.feed(p.level, p.duration_us).inspect(|_| d.reset())).collect();
+            assert!(read.iter().all(|d| d.crc_valid), "{file}");
+            let mut codes: Vec<(u64, Option<u8>)> = read.iter().map(|d| (d.data >> 8, d.button)).collect();
+            codes.dedup();
+            let let_go = codes.iter().filter(|c| c.1.is_some()).count();
+            assert_eq!((codes.len() - let_go, let_go), (presses, releases), "{file}");
+            codes.dedup_by_key(|c| c.0);
+            assert_eq!(codes.len(), presses, "{file}: a release has the code of its press");
+        }
     }
 
     /// Real frames of both cars hold, also those whose check is sent turned over; one wrong bit
