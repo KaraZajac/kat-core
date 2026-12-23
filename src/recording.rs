@@ -126,10 +126,6 @@ impl Frame {
             && self.signal.button == next.signal.button
             && rolling
     }
-
-    fn failed(&self) -> bool {
-        self.check == Some(false)
-    }
 }
 
 /// One press of a button: the copies of its frame that were read.
@@ -814,14 +810,21 @@ impl Recording {
     fn group(&mut self, i: usize) {
         let f = &self.frames[i];
         let since = |p: &Press| f.start_us.saturating_sub(p.end_us);
-        // The last copy of a press, and the last one that did not come in damaged.
+        // The last copy of a press, and the last one whose check holds.
         let last = |p: &Press| p.frames.last().map(|&n| &self.frames[n]);
-        let whole = |p: &Press| p.frames.iter().rev().map(|&n| &self.frames[n]).find(|c| !c.failed());
+        let whole = |p: &Press| p.frames.iter().rev().map(|&n| &self.frames[n]).find(|c| c.check == Some(true));
         // The copies of a press are the same code.
         let same = |p: &Press| since(p) < PRESS_GAP_US && [last(p), whole(p)].into_iter().flatten().any(|c| c.same_code(f));
-        // A damaged copy reads as another code, or as another remote. Its check tells that it is neither: it belongs to
-        // the copies it stands beside.
-        let beside = |p: &Press| since(p) < COPY_GAP_US && last(p).is_some_and(|c| c.protocol == f.protocol) && (f.failed() || whole(p).is_none());
+        // A copy that came in damaged reads as another code, or as another remote: its check fails, or was cut off. It
+        // belongs to the copies it stands beside. Two codes that hold are two presses, and where nothing has a check
+        // there is no telling.
+        let beside = |p: &Press| {
+            let (last, whole) = (last(p), whole(p));
+            since(p) < COPY_GAP_US
+                && last.is_some_and(|c| c.protocol == f.protocol)
+                && !(f.check == Some(true) && whole.is_some())
+                && [Some(f), last, whole].into_iter().flatten().any(|c| c.check.is_some())
+        };
         // Another remote, or a copy read wrong, can stand between two copies.
         let recent = || (0..self.presses.len()).rev().take(8);
         let press = recent().find(|&k| same(&self.presses[k])).or_else(|| recent().find(|&k| beside(&self.presses[k])));
@@ -1049,6 +1052,9 @@ mod tests {
         assert_eq!(pressed(&[(1, 7, holds, 0), (9, 5, fails, 50), (1, 7, holds, 100)]), (vec![(3, 7)], 1));
         assert_eq!(pressed(&[(9, 5, fails, 0), (8, 4, fails, 50), (1, 7, holds, 100), (1, 7, holds, 150)]), (vec![(4, 7)], 1));
         assert_eq!(pressed(&[(1, 7, holds, 0), (1, 5, fails, 50), (1, 4, fails, 100)]), (vec![(3, 7)], 1));
+        // One that was cut off before its check is damaged too.
+        assert_eq!(pressed(&[(1, 7, holds, 0), (9, 5, None, 50), (1, 7, holds, 100)]), (vec![(3, 7)], 1));
+        assert_eq!(pressed(&[(9, 5, None, 0), (8, 4, fails, 50), (1, 7, holds, 100)]), (vec![(3, 7)], 1));
         // The next press follows at once, with a damaged copy between them.
         assert_eq!(pressed(&[(1, 7, holds, 0), (9, 5, fails, 50), (1, 8, holds, 100), (1, 8, holds, 150)]), (vec![(2, 7), (2, 8)], 1));
         // Further away it is a signal that failed, and stays one; so do those of a protocol without a check.

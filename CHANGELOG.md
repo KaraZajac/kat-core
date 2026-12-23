@@ -12,12 +12,12 @@ All notable changes to kat-core are documented here. What changed before it was 
   presses in the five recordings it read 85; now it reads every one, 700 frames, and all of them hold their check.
 - BMW FZV: a frame that comes once is read, if its check holds. The trunk button of one car sends its code again with the
   check turned over, most likely when it is let go, and often only once. That frame is called "Release".
-- `recording`: a damaged copy is counted to the press it stands in. It read as another code or another remote, and so was a
-  press, or a remote, of its own.
+- `recording`: a damaged copy, which fails its check or was cut off before it, is counted to the press it stands in. It read
+  as another code or another remote, and so was a press, or a remote, of its own.
 - `parts::slices`: where a recording has many bursts of another sender, or of another kind, beside a remote's presses, the
   bits are lined up by the remote's frames and no longer by those.
 - `analysis::reverse`: the wake-up of a Manchester signal reads as ones or as zeros, by the half bit the reading began with.
-  Bursts of either kind are lined up now. With these two the checksum finder is sure of the checksum of 88 of the
+  Bursts of either kind are lined up now. With these two the checksum finder is sure of the checksum of 87 of the
   library's remotes (76 before), and of 374 frames that were changed and got their checksum anew the decoders take 357
   (314 of 340).
 

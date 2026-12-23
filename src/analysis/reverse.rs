@@ -211,10 +211,10 @@ fn whole(burst: &[StoredLevelDuration], r: &Rules) -> Vec<(Bit, usize)> {
 /// A wake-up is one value from end to end, and in Manchester code it can be read as either: that depends on the half bit
 /// the reading began with. Where the bursts have both, all get the value that most have; they were not lined up else.
 fn one_wake_up(rows: &mut [Vec<(Bit, usize)>]) {
-    // Its value, where it begins, behind a damaged bit or two, and how long it is.
+    // Its value, where it begins, behind a few damaged bits, and how long it is.
     let wake_up = |row: &Vec<(Bit, usize)>| {
         let from = |i: usize| row.get(i)?.0.map(|v| (v, i, row[i..].iter().take_while(|b| b.0 == Some(v)).count()));
-        (0..4).filter_map(from).max_by_key(|w| w.2).filter(|w| w.2 >= 2 * WAKE_UP)
+        (0..8).filter_map(from).max_by_key(|w| w.2).filter(|w| w.2 >= 2 * WAKE_UP)
     };
     let all: Vec<Option<(bool, usize, usize)>> = rows.iter().map(wake_up).collect();
     let ones = all.iter().flatten().filter(|w| w.0).count();
