@@ -3,7 +3,10 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
-## [Unreleased]
+## [2.0.1] - 2026-12-24
+
+A key search no longer takes hours on a GPU that is slower than the CPU beside it. The decoders, encoders and radios are
+those of 2.0.0.
 
 ### Changed
 
