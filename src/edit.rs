@@ -99,25 +99,37 @@ pub fn recorded(rec: &Recording, part: &Part) -> Vec<LevelDuration> {
 enum Fate {
     /// It gets these bits: its own, but for those that were changed.
     Changed(Vec<Bit>),
-    /// It was received badly: the copy that was changed takes its place.
-    Replaced,
+    /// The same of a copy that was sent the other way round, as some remotes send every other one.
+    Turned(Vec<Bit>),
+    /// It was received badly: the copy that was changed takes its place, the other way round if this one was.
+    Replaced(bool),
     /// It is another frame, and stays what it is.
     Other,
 }
 
 fn fate(own: &Row, model: &Row, change: &Change) -> Fate {
-    // The bits both of them have.
-    let both = || (0..model.at + model.bits.len()).filter_map(|c| Some((own.get(c).flatten()?, model.get(c).flatten()?)));
-    let (n, same) = both().fold((0, 0), |(n, s), (a, b)| (n + 1, s + usize::from(a == b)));
-    let whole = own.at == model.at && own.bits.len() == model.bits.len() && own.bits.iter().zip(&model.bits).all(|(a, b)| a.is_some() == b.is_some());
+    // The bits both of them have, as a decoder read them, if one did: behind a bit that was lost a burst's own stand in the
+    // wrong columns.
+    let columns = 0..frame_end(model);
+    let both = columns.clone().filter_map(|c| Some((own.bit(c)?, model.bit(c)?)));
+    let (n, same) = both.fold((0, 0), |(n, s), (a, b)| (n + 1, s + usize::from(a == b)));
+    let astray = |c: usize| own.get(c).flatten().is_some_and(|b| own.told.get(c).copied().flatten().is_some_and(|told| told != b));
+    let whole = own.at == model.at && own.bits.len() == model.bits.len() && own.bits.iter().zip(&model.bits).all(|(a, b)| a.is_some() == b.is_some()) && !columns.clone().any(astray);
     // (Frames that take turns begin alike: a few bits in common say nothing.)
-    let known = model.bits.iter().flatten().count();
+    let known = columns.filter(|&c| model.bit(c).is_some()).count();
+    // The copies of a press can count themselves: what was not changed stays each copy's own.
+    let bits = |turned: bool| change.bits.iter().enumerate().map(|(i, b)| if model.bits.get(i) == Some(b) { own.bits[i] } else { b.map(|b| b != turned) }).collect();
     match (whole, n * 2 > known && same * 100 >= n * 85) {
-        // The copies of a press can count themselves: what was not changed stays each copy's own.
-        (true, true) => Fate::Changed(change.bits.iter().enumerate().map(|(i, b)| if model.bits.get(i) == Some(b) { own.bits[i] } else { *b }).collect()),
-        (false, true) => Fate::Replaced,
+        (true, true) => Fate::Changed(bits(false)),
+        (false, true) => Fate::Replaced(false),
+        (_, false) if n * 2 > known && same * 100 <= n * 15 => if whole { Fate::Turned(bits(true)) } else { Fate::Replaced(true) },
         _ => Fate::Other,
     }
+}
+
+/// The column behind a frame's last bit: what follows is its pause, or the wake-up of the next.
+fn frame_end(model: &Row) -> usize {
+    model.told.iter().rposition(Option::is_some).map_or(model.at + model.bits.len(), |c| c + 1)
 }
 
 fn put_right(mut bits: Vec<Bit>, checks: &[Check]) -> Vec<Bit> {
@@ -149,8 +161,11 @@ pub fn press(read: &Read, change: &Change) -> Vec<LevelDuration> {
     let write = |at: std::ops::Range<usize>, row: &Row, bits: &[Bit], skip: usize| reverse::write(&stored(rec, at), read.rules, row, bits, &read.lengths, skip);
     let changed = put_right(change.bits.to_vec(), change.checks);
     // What follows the frame, a mark or the pause, is no bit, and need not be the same behind each copy.
-    let tail = model.bits.iter().skip(model.bits.len() * 3 / 4).position(Option::is_none).map_or(model.bits.len(), |i| model.bits.len() * 3 / 4 + i);
-    let repaired = |own: &Row| -> Vec<Bit> {
+    let long = frame_end(model).saturating_sub(model.at).min(model.bits.len());
+    let tail = model.bits[..long].iter().skip(long * 3 / 4).position(Option::is_none).map_or(long, |i| long * 3 / 4 + i);
+    let round = |bits: &[Bit], turned: bool| -> Vec<Bit> { bits.iter().map(|b| b.map(|b| b != turned)).collect() };
+    let repaired = |own: &Row, turned: bool| -> Vec<Bit> {
+        let changed = round(&changed, turned);
         let edited = |i: usize| change.bits.get(i) != model.bits.get(i);
         let at = |i: usize| if i < tail || edited(i) { changed.get(i).copied() } else { own.bits.get(i).copied() };
         (0..changed.len().max(own.bits.len())).map_while(at).collect()
@@ -168,10 +183,13 @@ pub fn press(read: &Read, change: &Change) -> Vec<LevelDuration> {
     // A wake-up of its own, or what else is no frame.
     let other = |range: std::ops::Range<usize>| Some(trimmed(rec, range)).filter(|r| !r.is_empty());
     let plain = Row::default();
+    // One burst can hold several copies: up to where all is written, and which bursts are.
+    let (mut done, mut written) = (0, 0);
     for copy in &copies {
-        let mut from = copy.start;
-        let bursts = read.slices.iter().enumerate().filter(|(_, s)| s.part == of.part && s.pulses.start < copy.end && s.pulses.end > copy.start);
+        let mut from = copy.start.max(done);
+        let bursts = read.slices.iter().enumerate().skip(written).filter(|(_, s)| s.part == of.part && s.pulses.start < copy.end && s.pulses.end > copy.start);
         for (i, s) in bursts {
+            written = i + 1;
             let skip = noise(s);
             let start = s.pulses.start + skip;
             if let Some(range) = other(from..start.max(from)) {
@@ -180,9 +198,10 @@ pub fn press(read: &Read, change: &Change) -> Vec<LevelDuration> {
             let own = &read.table.rows[i];
             let pulses = match fate(own, model, change) {
                 Fate::Changed(bits) => write(whole(s), own, &put_right(bits, change.checks), skip),
+                Fate::Turned(bits) => write(whole(s), own, &round(&put_right(round(&bits, true), change.checks), true), skip),
                 // Its own beginning is there: what stands before the frame is its own too.
-                Fate::Replaced if own.at == model.at && own.bits.len() >= LEAST * 2 => write(whole(s), own, &repaired(own), skip),
-                Fate::Replaced => write(whole(of), model, &changed, noise(of)),
+                Fate::Replaced(turned) if own.at == model.at && own.bits.len() >= LEAST * 2 => write(whole(s), own, &repaired(own, turned), skip),
+                Fate::Replaced(turned) => write(whole(of), model, &round(&changed, turned), noise(of)),
                 Fate::Other => write(whole(s), own, &own.bits, skip),
             };
             put(&mut out, start..whole(s).end, pulses);
@@ -191,6 +210,7 @@ pub fn press(read: &Read, change: &Change) -> Vec<LevelDuration> {
         if let Some(range) = other(from..copy.end.max(from)) {
             put(&mut out, range.clone(), write(range, &plain, &[], 0));
         }
+        done = from.max(copy.end);
     }
     out.out
 }
@@ -343,6 +363,73 @@ mod tests {
             assert!((at[0].0 - 24_600.0).abs() < 60.0, "{:?}", at[0]);
             let other: Vec<Bit> = whole.iter().map(|b| b.map(|b| !b)).collect();
             assert!(places(&made, pause, &rules, &other).is_empty());
+        }
+    }
+
+    /// What becomes of a copy: inverted as some remotes send every other one, with a hole in it, with its bits in the wrong
+    /// columns behind one that was lost, and another frame altogether.
+    #[test]
+    fn copies_are_known_for_what_they_are() {
+        let code: Vec<Bit> = (0..48).map(|i| Some(0x9C5E_31A7_4D26u64 >> (47 - i) & 1 == 1)).collect();
+        let row = |bits: Vec<Bit>| Row { pulses: (0..bits.len()).collect(), bits, ..Row::default() };
+        let round = |bits: &[Bit]| -> Vec<Bit> { bits.iter().map(|b| b.map(|b| !b)).collect() };
+        let model = row(code.clone());
+        let mut bits = code.clone();
+        bits[20] = bits[20].map(|b| !b);
+        let of = |own: &Row| fate(own, &model, &Change { row: 0, bits: &bits, checks: &[] });
+        assert!(matches!(of(&model), Fate::Changed(b) if b == bits));
+        assert!(matches!(of(&row(round(&code))), Fate::Turned(b) if b == round(&bits)));
+        let mut hole = code.clone();
+        hole[5] = None;
+        assert!(matches!(of(&row(hole.clone())), Fate::Replaced(false)) && matches!(of(&row(round(&hole))), Fate::Replaced(true)));
+        // Two bits lost at the 12th: the decoder knows better.
+        let mut late = code.clone();
+        late.drain(12..14);
+        late.extend([Some(true), Some(false)]);
+        assert!(matches!(of(&row(late.clone())), Fate::Other));
+        assert!(matches!(of(&Row { told: code.clone(), ..row(late) }), Fate::Replaced(false)));
+        let other: Vec<Bit> = (0..48).map(|i| Some(0x5A13_0F77_C8E2u64 >> (47 - i) & 1 == 1)).collect();
+        assert!(matches!(of(&row(other)), Fate::Other));
+    }
+
+    /// Every copy of a press gets the change, and the signal stays as long as it was: where one burst holds several of the
+    /// copies, where the copy that was changed goes on behind its frame, and where one stands behind a long
+    /// wake-up. No decoder reads the old code in it any more.
+    #[test]
+    fn every_copy_gets_the_change() {
+        for file in ["vag/more/2018_audi_q3_unlock_x10.sub", "vag/more/a220ul.sub", "kia-hyundai/more/kia_v7_korea_h6_dxl.sub", "fiat/more/2022_fiat_panda_close.sub"] {
+            let path = std::path::Path::new("IMPORTS").join(file);
+            if !path.exists() {
+                assert!(!std::path::Path::new("IMPORTS/vag").exists(), "{file} is not in the library");
+                return;
+            }
+            let rec = recording::open(&path).unwrap();
+            let all = parts::parts(&rec);
+            let of = parts::kinds(&rec, &all).into_iter().find(|of| all[of[0]].press.is_some()).unwrap();
+            let bursts = |s: &[Slice]| -> Vec<Burst> { s.iter().map(|s| Burst { pulses: stored(&rec, s.pulses.clone()), press: s.part }).collect() };
+            let slices = parts::slices(&rec, &all, &of, parts::usual_pause(&rec, &all, &of));
+            let clock = parts::measure(&rec, &all[of[0]]).clock.map(|c| (c.tick_us, c.skew_us));
+            let rules = parts::rules(&rec, &all, &of, &bursts(&slices), clock).unwrap();
+            let slices = parts::cut_repeats(&rec, slices, &rules);
+            let at = parts::frames_at(&rec, &all, &slices, &mut Default::default());
+            let table = reverse::read_by(&bursts(&slices), &rules, &at);
+            let read = Read { rec: &rec, parts: &all, slices: &slices, table: &table, rules: &rules, lengths: Lengths::of(&bursts(&slices), &rules) };
+            let presses: Vec<usize> = slices.iter().map(|s| s.part).collect();
+            for &(part, row) in reverse::columns(&table, &presses, |_| None).presses.iter().take(3) {
+                let mut bits = table.rows[row].known();
+                bits[40] = bits[40].map(|b| !b);
+                let made = press(&read, &Change { row, bits: &bits, checks: &[] });
+                let long = |p: &[LevelDuration]| p.iter().map(|p| u64::from(p.duration_us)).sum::<u64>();
+                let was = recorded(&rec, &all[part]);
+                assert!(long(&made).abs_diff(long(&was)) * 50 < long(&was), "{file}: {} ms of {}", long(&made) / 1000, long(&was) / 1000);
+                let code = |f: &recording::Frame| (f.protocol.clone(), f.signal.data, f.signal.extra);
+                let old: Vec<_> = all[part].copies.iter().filter_map(|c| c.frame).map(|f| code(&rec.frames[f])).collect();
+                let mut air = vec![LevelDuration::new(false, 900_000)];
+                air.extend(made);
+                air.push(LevelDuration::new(false, 900_000));
+                let now = Recording::of_pulses("made", &air, rec.frequency, rec.modulation);
+                assert!(!old.is_empty() && !now.frames.iter().any(|f| old.contains(&code(f))), "{file}: press {part}");
+            }
         }
     }
 }

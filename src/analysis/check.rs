@@ -25,6 +25,8 @@ const USUAL: f64 = 5.0;
 const KNOWN_BY_NAME: f64 = 5.0;
 /// The most frames that are looked at.
 const FRAMES: usize = 64;
+/// With fewer different ones than this too much fits by chance: of 3 frames, 16 and 32 bits are found that are no checksum.
+const FEWEST: usize = 4;
 
 /// How a checksum is worked out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -572,6 +574,39 @@ fn odd_constants(poly: u32, init: u32, xor_out: u32, w: usize) -> u32 {
     }
 }
 
+/// [`find`] in the first of these sets of frames, and in the next when nothing sure is in it. The frames of a set are equally
+/// long.
+///
+/// Then in parts of the first set: a single frame that came in damaged, where nothing tells, and no checksum holds in all of
+/// them. In one of two or three parts it is not, and what is found there has to hold in four of five of the whole set.
+pub fn find_in(sets: &[Vec<Vec<bool>>]) -> Vec<Found> {
+    let mut first = Vec::new();
+    for frames in sets {
+        let found = find(frames);
+        if found.iter().any(Found::is_sure) {
+            return found;
+        }
+        if first.is_empty() {
+            first = found;
+        }
+    }
+    let Some(all) = sets.first() else { return first };
+    let distinct = all.iter().collect::<BTreeSet<_>>().len();
+    let parts = (distinct / FEWEST).min(3);
+    for k in (0..parts).filter(|_| parts > 1) {
+        let some: Vec<Vec<bool>> = all.iter().skip(k).step_by(parts).cloned().collect();
+        let mut found = find(&some);
+        for f in &mut found {
+            (f.of, f.holds) = (all.len(), all.iter().filter(|x| f.check.holds(x)).count());
+        }
+        found.retain(|f| f.is_sure() && f.holds * 5 >= f.of * 4);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    first
+}
+
 /// The checksums in these frames, the surest first: frames of one remote that differ, as they were sent, whole and
 /// without an error. Frames of other lengths than most are passed over.
 pub fn find(frames: &[Vec<bool>]) -> Vec<Found> {
@@ -584,7 +619,7 @@ pub fn find(frames: &[Vec<bool>]) -> Vec<Found> {
     some.dedup();
     let every = some.len().div_ceil(FRAMES);
     let some: Vec<Vec<bool>> = some.into_iter().step_by(every.max(1)).collect();
-    let Some(search) = Search::new(&some, long - cut).filter(|s| s.frames.len() > 2) else { return Vec::new() };
+    let Some(search) = Search::new(&some, long - cut).filter(|s| s.frames.len() >= FEWEST) else { return Vec::new() };
 
     let mut hits: Vec<Found> = Vec::new();
     std::thread::scope(|scope| {
@@ -978,6 +1013,24 @@ mod tests {
             assert_eq!(Check { reflect_in: !reflect_in, reflect_out: !reflect_out, ..c }.known().map(|n| n.split('/').next()), Some(name.split('/').next()), "{name}");
             assert!(c.fix(&mut frame) && c.holds(&frame) && !c.fix(&mut frame));
         }
+    }
+
+    /// One frame in fifteen that came in damaged, where nothing tells, hides a checksum from [`find`] and not from [`find_in`].
+    /// What is no checksum is none in a part of the frames either, and three frames are too few for any.
+    #[test]
+    fn a_damaged_frame_does_not_hide_the_checksum() {
+        let mut next = random(7);
+        let crc = Check { at: 48, bits: 8, from: 0, to: 48, without: None, kind: Kind::Crc { poly: 0x2F, init: 0, xor_out: 0 }, reflect_in: false, reflect_out: false };
+        let mut frames: Vec<Vec<bool>> = (0..15).map(|_| bits(u128::from(next() >> 16) << 8, 56)).collect();
+        frames.iter_mut().for_each(|f| assert!(crc.fix(f) || crc.holds(f)));
+        assert!(find(&frames)[0].is_sure());
+        frames[4][20] ^= true;
+        assert!(!find(&frames).iter().any(Found::is_sure));
+        let found = find_in(&[frames.clone()]);
+        assert_eq!((found[0].check, found[0].holds, found[0].of), (crc, 14, 15));
+        let noise: Vec<Vec<bool>> = (0..15).map(|_| bits(u128::from(next()), 56)).collect();
+        assert!(!find_in(&[noise]).iter().any(Found::is_sure));
+        assert!(find_in(&[frames[..3].to_vec()]).is_empty());
     }
 
     #[test]

@@ -317,6 +317,9 @@ pub use tx_copies::{repeated, transmission, transmission_native};
 pub(crate) use tx_copies::base_te;
 pub use fiat_v1::saved_key_any_epoch as fiat_v1_saved_key_any_epoch;
 pub use stream_locator::{LocatedFrame, StreamLocator};
+/// What the frame a remote sends when its button is let go is called.
+pub const RELEASE: &str = "Release";
+
 pub use info::{check_of, has_checksum, has_checksum_for, lookup as protocol_info, ProtocolInfo};
 /// PSA TEA key recovery for the signal menu's "Recover key" action (ProtoPirate's brute force,
 /// which the references also run on demand rather than while decoding).

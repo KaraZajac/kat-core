@@ -1402,6 +1402,10 @@ pub fn frame_of(protocol: &str, signal: &DecodedSignal) -> Result<Hitag2Frame, S
     }
     let uid = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
     let btn = raw[6] >> 4;
+    // As before KAT listed it: only the frames of a button are taken.
+    if remote == Hitag2Remote::FiatV1 && btn == 0 {
+        return Err("this frame was sent when the button was let go: take a press of the remote".into());
+    }
     let cnt = (u32::from(raw[6] & 0x0F) << 6) | u32::from(raw[7] >> 2);
     let hop = (u32::from(raw[7] & 0x03) << 30)
         | (u32::from(raw[8]) << 22)

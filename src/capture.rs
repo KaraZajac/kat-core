@@ -376,6 +376,14 @@ impl Capture {
             && !self.psa_older_code().is_some_and(|(_, remote)| remote.is_some())
     }
 
+    /// Whether this is the frame a remote sends when its button is let go: no press, and no command.
+    /// BMW and Mini keys and many Fiat V1 remotes send one behind each press.
+    pub fn is_release(&self) -> bool {
+        self.button.is_some_and(|code| {
+            crate::protocols::capture_button_name(self.protocol_name(), code, self.data, self.data_extra, self.serial) == Some(crate::protocols::RELEASE)
+        })
+    }
+
     /// Get CRC status as a string: "-" when there is nothing to check (an unknown signal, or a
     /// protocol without a checksum), else "OK" or "FAIL".
     pub fn crc_status(&self) -> &str {
@@ -664,6 +672,18 @@ mod tests {
         }
         c.measured = Some(RfMeasurement { offset_hz: f32::NAN, ..m });
         assert_eq!(c.heard_frequency(), 433_920_000);
+    }
+
+    #[test]
+    fn a_release_is_told_from_a_press() {
+        let capture = |protocol: &str, button: Option<u8>| {
+            let mut c = Capture::from_pairs(0, 433_920_000, Vec::new());
+            (c.protocol, c.button) = (Some(protocol.to_string()), button);
+            c.is_release()
+        };
+        assert!(capture("Fiat V1", Some(0)) && capture("BMW/Mini V3", Some(0x10)) && capture("BMW FZV", Some(0)));
+        assert!(!capture("Fiat V1", Some(8)) && !capture("BMW/Mini V3", Some(8)) && !capture("BMW FZV", None));
+        assert!(!capture("Princeton", Some(0)), "0 is a button there");
     }
 
     /// `data_hex` pads to the frame's bytes up to 8: never zeros in front of a long frame's first

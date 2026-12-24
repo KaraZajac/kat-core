@@ -26,6 +26,9 @@ pub struct Line {
     /// The frame's first bit in `symbols`, and how many bits it has.
     pub first: usize,
     pub count: usize,
+    /// How many bits of the decoder's frame are not there: its first ones, which came in damaged. The decoder knew them
+    /// all the same (Fiat V1's are the same in every frame), and the rest are the frame's last.
+    pub missing: usize,
     /// The frame's bits are the ones the decoder reported. Otherwise they are the bits as sent: high
     /// then low is 1 for Manchester, a long pulse is 1 for PWM.
     pub matched: bool,
@@ -37,7 +40,7 @@ pub struct Byte {
     pub start_us: u64,
     pub end_us: u64,
     pub value: u8,
-    /// 8, or fewer for the last one.
+    /// 8, or fewer for the last one, and for the first one of a frame whose first bits are [`Line::missing`].
     pub bits: usize,
 }
 
@@ -48,10 +51,14 @@ impl Line {
         &self.symbols[self.first.min(end)..end]
     }
 
-    /// The frame's bits in eights, the first bit sent highest. A short last byte is not padded.
+    /// The frame's bits in eights, the first bit sent highest. A short byte, the last one or one whose first bits are
+    /// missing, is not padded.
     pub fn bytes(&self) -> Vec<Byte> {
-        self.frame()
-            .chunks(8)
+        let frame = self.frame();
+        let (first, rest) = frame.split_at(((8 - self.missing % 8) % 8).min(frame.len()));
+        std::iter::once(first)
+            .filter(|c| !c.is_empty())
+            .chain(rest.chunks(8))
             .map(|c| Byte {
                 start_us: c[0].start_us,
                 end_us: c[c.len() - 1].end_us,
@@ -85,8 +92,9 @@ pub fn read(
         _ => Vec::new(),
     };
     let needles = needles(signal);
+    let placed = |line: Line| Line { missing: missing(&line, signal), ..line };
     if let Some(line) = find(&runs, &needles, 0) {
-        return Some(line);
+        return Some(placed(line));
     }
     // Some decoders read their pulses in a way of their own. Where so many bits are found, they are the frame's.
     let others: [&dyn Fn() -> Vec<Vec<Symbol>>; 5] = [
@@ -97,6 +105,9 @@ pub fn read(
         &|| widths(pulses, start_us, false),
     ];
     if let Some(line) = others.iter().find_map(|read| find(&read(), &needles, SURE_NEEDLE)) {
+        return Some(placed(line));
+    }
+    if let Some(line) = find_end(&runs, signal) {
         return Some(line);
     }
     // Behind a preamble of one bit value, if there is one. That can be a run of its own and longer than the data: the
@@ -107,7 +118,34 @@ pub fn read(
     let run = runs.into_iter().rev().filter(|r| r.len() >= MIN_RUN).max_by_key(|r| (r.len() - lead(r), r.len()))?;
     let first = Some(lead(&run)).filter(|n| run.len() - n >= MIN_RUN).unwrap_or(0);
     let count = run.len() - first;
-    Some(Line { symbols: run, first, count, matched: false })
+    Some(Line { symbols: run, first, count, missing: 0, matched: false })
+}
+
+/// The end of a frame whose first bits came in damaged: as much of the decoder's word as is there, with fewer bits before
+/// it than are missing, and the rest of the frame up to the end of the run.
+fn find_end(runs: &[Vec<Symbol>], signal: &DecodedSignal) -> Option<Line> {
+    let n = signal.data_count_bit;
+    let word: Vec<bool> = (0..n.min(64)).rev().map(|i| signal.data >> i & 1 == 1).collect();
+    let end = |missing: usize, run: &Vec<Symbol>, inverted: bool| {
+        let needle = &word[missing..];
+        let first = rfind(run, needle, inverted).filter(|first| *first < missing && needle.iter().any(|b| *b != needle[0]))?;
+        let there = run.len() - first;
+        (there.abs_diff(n - missing) <= 1).then(|| {
+            let symbols = run.iter().map(|s| Symbol { bit: s.bit != inverted, ..*s }).collect();
+            Line { symbols, first, count: there.min(n - missing), missing, matched: true }
+        })
+    };
+    (1..=word.len().saturating_sub(SURE_NEEDLE)).find_map(|missing| {
+        runs.iter().rev().find_map(|run| [false, true].into_iter().find_map(|inverted| end(missing, run, inverted)))
+    })
+}
+
+/// How many of the decoder's first bits are not in the line, when what is there is the end of its frame.
+fn missing(line: &Line, signal: &DecodedSignal) -> usize {
+    let (long, there) = (signal.data_count_bit.min(64), line.frame());
+    let missing = signal.data_count_bit.saturating_sub(there.len());
+    let own = (missing..long).map(|k| signal.data >> (long - 1 - k) & 1 == 1);
+    if missing + SURE_NEEDLE <= long && own.zip(there).all(|(bit, s)| bit == s.bit) { missing } else { 0 }
 }
 
 /// The frame, where one of `needles` with at least `least` bits is in one of the runs. The frame ends the pulses, so the
@@ -119,7 +157,7 @@ fn find(runs: &[Vec<Symbol>], needles: &[(Vec<bool>, usize)], least: usize) -> O
                 let Some(first) = rfind(run, needle, inverted) else { continue };
                 let symbols: Vec<Symbol> = run.iter().map(|s| Symbol { bit: s.bit != inverted, ..*s }).collect();
                 let count = (*count).min(symbols.len() - first);
-                return Some(Line { symbols, first, count, matched: true });
+                return Some(Line { symbols, first, count, missing: 0, matched: true });
             }
         }
     }
@@ -385,6 +423,30 @@ mod tests {
         let line = read(&pulses, 0, Coding::DifferentialManchester, &TIMING, &signal(data, 64)).unwrap();
         assert!(line.matched);
         assert_eq!(line.bytes().iter().fold(0u64, |v, b| (v << 8) | u64::from(b.value)), data);
+    }
+
+    /// A frame whose first bits came in damaged, and which its decoder read all the same: the bytes are cut where the
+    /// whole frame's are, and how many bits are missing is said. In one that is only shorter than the decoder's word
+    /// nothing is.
+    #[test]
+    fn a_frame_without_its_first_bits() {
+        let data = 0x0001_06FF_1C2E_25C5u64;
+        let halves: Vec<bool> = (0..64).rev().flat_map(|i| [data >> i & 1 == 1, data >> i & 1 == 0]).collect();
+        for cut in [0, 3, 8, 13] {
+            let mut pulses = vec![LevelDuration::new(false, 9_000)];
+            pulses.extend(wire(&halves[2 * cut..], 250, 0));
+            let line = read(&pulses, 0, Coding::Manchester, &TIMING, &signal(data, 64)).unwrap();
+            // (The first half of the first bit there is part of the silence when it is low.)
+            assert!(line.matched && line.missing.abs_diff(cut) <= 1 && line.missing + line.frame().len() == 64, "{cut}: {}", line.missing);
+            let bytes = line.bytes();
+            assert!(bytes[1..].iter().all(|b| b.bits == 8) && bytes[0].bits == 8 - line.missing % 8, "{cut}");
+            let last = |n: usize| bytes[bytes.len() - n..].iter().fold(0u64, |v, b| v << 8 | u64::from(b.value));
+            assert_eq!(last(6), data & 0xFFFF_FFFF_FFFF, "{cut}");
+        }
+        // Behind the 64 bits of its word a decoder counts 16 that are not in the pulses it was given.
+        let mut pulses = vec![LevelDuration::new(false, 9_000)];
+        pulses.extend(wire(&halves, 250, 0));
+        assert_eq!(read(&pulses, 0, Coding::Manchester, &TIMING, &signal(data, 80)).unwrap().missing, 0);
     }
 
     #[test]

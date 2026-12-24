@@ -23,6 +23,7 @@ fiat/fiat_panda.sub | 433920000 | Fiat V1 | data=1EFB82D662234/104 extra=A66F54F
 fiat/fiat_panda.sub | 433920000 | Fiat V1 | data=1EFB82D662234/104 extra=A66F54FA6D sn=EFB82D66 btn=2 cnt=8D crc=1 tx=1
 fiat/fiat_panda.sub | 433920000 | Fiat V1 | data=1EFB82D662234/104 extra=A66F54FA6D sn=EFB82D66 btn=2 cnt=8D crc=1 tx=1
 fiat/fiat_panda.sub | 433920000 | Fiat V1 | data=1EFB82D662234/104 extra=A66F54FA6D sn=EFB82D66 btn=2 cnt=8D crc=1 tx=1
+fiat/fiat_panda.sub | 433920000 | Fiat V1 | data=1EFB82D662234/104 extra=A66F54FA6D sn=EFB82D66 btn=2 cnt=8D crc=1 tx=1
 fiat/fiat_type_0_n1.sub | 433889000 | Fiat V0 | data=A03BF86854536200/71 sn=54536200 btn=3B cnt=F868 crc=0 tx=1
 fiat/fiat_type_0_n2.sub | ERR Not a RAW or key .sub file: no Protocol in key file
 ford/0000_ford_ts_x4.sub | 433920000 | Ford V0 | data=55DA59BD61897199/64 extra=B099 sn=43C024F8 btn=1 cnt=B9C8 crc=1 tx=1
@@ -1337,10 +1338,13 @@ nissan/nissan_frotier_unlock_4.sub | 434176948 | (none)
 nissan/skyline_close_us.sub | 314980000 | (none)
 nissan/skyline_open_us.sub | 314980000 | (none)
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25114D/104 extra=1C26188AE68 sn=468F5D25 btn=1 cnt=53 crc=1 tx=1
+opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25014D/104 extra=1F869DE2E9C sn=468F5D25 btn=0 cnt=53 crc=1 tx=0
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D251150/104 extra=1DACE693AB7 sn=468F5D25 btn=1 cnt=54 crc=1 tx=1
+opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D250150/104 extra=1D34CFA46C3 sn=468F5D25 btn=0 cnt=54 crc=1 tx=0
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25115A/104 extra=1FACCD31609 sn=468F5D25 btn=1 cnt=56 crc=1 tx=1
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25115A/104 extra=1FACCD31609 sn=468F5D25 btn=1 cnt=56 crc=1 tx=1
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25115A/104 extra=1FACCD31609 sn=468F5D25 btn=1 cnt=56 crc=1 tx=1
+opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25015A/104 extra=1E24C587A66 sn=468F5D25 btn=0 cnt=56 crc=1 tx=0
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25115E/104 extra=1FA649B36CD sn=468F5D25 btn=1 cnt=57 crc=1 tx=1
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25115E/104 extra=1FA649B36CD sn=468F5D25 btn=1 cnt=57 crc=1 tx=1
 opel/2008_opel_vectra.sub | 433920000 | Fiat V1 | data=1468F5D25115E/104 extra=1FA649B36CD sn=468F5D25 btn=1 cnt=57 crc=1 tx=1

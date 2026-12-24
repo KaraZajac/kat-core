@@ -115,6 +115,11 @@ impl Frame {
         }
     }
 
+    /// Whether this is what the remote sends when its button is let go.
+    pub fn is_release(&self) -> bool {
+        self.button == Some(protocols::RELEASE)
+    }
+
     /// Whether both are the same code of the same remote.
     fn same_code(&self, next: &Frame) -> bool {
         let rolling = match (self.signal.counter, next.signal.counter) {
@@ -672,7 +677,10 @@ impl Recording {
         let f = self.frames.get(i)?;
         let coding = protocols::protocol_info(&f.protocol)?.encoding;
         let decoder = registry().get(&f.protocol)?;
-        let pulses = self.pulses.get(f.pulses.clone()).filter(|p| !p.is_empty())?;
+        // A decoder can be done with the last pulse, and the pause behind it still holds half a bit.
+        let last = f.pulses.end.checked_sub(1).and_then(|i| self.pulses.get(i));
+        let end = f.pulses.end + usize::from(last.is_some_and(|p| p.level) && f.pulses.end < self.pulses.len());
+        let pulses = self.pulses.get(f.pulses.start..end).filter(|p| !p.is_empty())?;
         let start = self.starts[f.pulses.start];
         // The protocol's own timing first, then the others it is sent with.
         let mut best: Option<Line> = None;
@@ -720,10 +728,13 @@ impl Recording {
         let mut end_us = self.starts[end];
         if let Some(d) = registry().get(&protocol) {
             let timing = d.timing();
-            at.start = frame_start(&self.pulses, at.clone(), &timing);
+            let timings: Vec<ProtocolTiming> = std::iter::once(timing).chain(d.timing_variants()).collect();
+            at = frame_place(&self.pulses, at, &timings, signal.data_count_bit);
+            at.end = burst_end(&self.pulses, &at, &timings);
+            end_us = self.starts[at.end];
             // The pause that ends a frame can hold its last half bit; the rest of it is silence.
             if let Some(p) = self.pulses[at.clone()].last().filter(|p| !p.level) {
-                end_us = self.starts[end - 1] + u64::from(p.duration_us.min(timing.te_long));
+                end_us = self.starts[at.end - 1] + u64::from(p.duration_us.min(timing.te_long));
             }
         }
         let frame = Frame {
@@ -934,6 +945,72 @@ fn on_clock(p: &LevelDuration, te: u32) -> bool {
     (1..=4).contains(&n) && p.duration_us.abs_diff(n * te) * 100 <= te * 45
 }
 
+/// Where the frame of `bits` bits is that a decoder reported at the end of the pulses `at`: by its clock ([`frame_start`]),
+/// at the timing that reaches the furthest back. Some frames cannot be told from the noise that way, and come out far
+/// shorter than their bits take: those of a decoder that reports from inside the next copy, of one whose timing is a
+/// multiple of the clock, and those with long pauses in them. They begin behind the last pause that is longer than
+/// what is in them.
+fn frame_place(pulses: &[LevelDuration], at: Range<usize>, timings: &[ProtocolTiming], bits: usize) -> Range<usize> {
+    let pause = |i: usize| if pulses[i].level { 0 } else { pulses[i].duration_us };
+    // How long pulses are, without the pause that ends them.
+    let long = |r: &Range<usize>| {
+        let all: u64 = pulses[r.clone()].iter().map(|p| u64::from(p.duration_us)).sum();
+        all - r.clone().last().map_or(0, |i| u64::from(pause(i)))
+    };
+    // (A bit takes at least one short pulse, and mostly two of them.)
+    let te = timings.iter().map(|t| t.te_short).min().unwrap_or(0);
+    let least = bits as u64 * u64::from(te);
+    let by_clock = |at: Range<usize>| timings.iter().map(|t| frame_start(pulses, at.clone(), t)).min().unwrap_or(at.start)..at.end;
+    let clocked = by_clock(at.clone());
+    if long(&clocked) * 2 >= least {
+        return clocked;
+    }
+    // The pause before the next copy, of which the decoder took a few pulses: longer than any before it.
+    let next = (at.start..at.end).rev().take(8).find(|&i| pause(i) > INNER_GAP_US);
+    let next = next.filter(|&i| (at.start..i).rev().take(bits).all(|k| pause(k) * 3 < pause(i) * 2));
+    let to = next.map_or(at.end, |i| i + 1);
+    let short = by_clock(at.start..to);
+    if long(&short) * 2 >= least {
+        return short;
+    }
+    // What ends the frame is no pause in it.
+    let end = to - usize::from(to > at.start && !pulses[to - 1].level);
+    let tiny = |k: &usize| pulses[*k].duration_us < te * 35 / 100;
+    let (mut from, mut time, mut longest) = (end, 0, 0);
+    while from > at.start {
+        let i = from - 1;
+        // Three pulses too short for this signal among a few are a receiver's noise.
+        let few = i..(i + 8).min(end);
+        if tiny(&i) && few.clone().filter(tiny).count() > 2 {
+            from = few.rev().find(tiny).map_or(from, |k| k + 1);
+            break;
+        }
+        if time >= least && pause(i) > longest + longest / 2 {
+            break;
+        }
+        longest = longest.max(pause(i));
+        time += u64::from(pulses[i].duration_us);
+        from -= 1;
+    }
+    from..to
+}
+
+/// Where the burst ends that a frame is in: some decoders are done a few bits before that. A few pulses on the clock and
+/// then a pause are its end; without a pause the next frame follows, and the frame ends where the decoder said.
+fn burst_end(pulses: &[LevelDuration], at: &Range<usize>, timings: &[ProtocolTiming]) -> usize {
+    const MOST: usize = 16;
+    let to = |te: u32| {
+        let pause = |i: usize| !pulses[i].level && pulses[i].duration_us > 4 * te + te / 2;
+        if at.is_empty() || pause(at.end - 1) {
+            return None;
+        }
+        let rest = at.end..pulses.len().min(at.end + MOST + 1);
+        let end = rest.clone().find(|&i| pause(i) || !on_clock(&pulses[i], te))?;
+        (pause(end)).then_some(end)
+    };
+    timings.iter().find_map(|t| to(t.te_short)).unwrap_or(at.end)
+}
+
 /// Where the frame that ends `at` begins. A decoder's range reaches back to the frame before it, over
 /// silence and noise; the frame is the pulses in front of its end that keep the protocol's clock, over
 /// a pause inside it (between a sync and the data) but not over the one before it.
@@ -967,6 +1044,8 @@ mod tests {
     fn library(file: &str) -> Option<Recording> {
         let path = Path::new("IMPORTS").join(file);
         if !path.exists() {
+            // Without the library there is nothing to test; with it, the name is wrong.
+            assert!(!Path::new("IMPORTS/vag").exists(), "{file} is not in the library");
             eprintln!("Skip: {} not found", path.display());
             return None;
         }
@@ -1001,6 +1080,43 @@ mod tests {
         assert!(r.bursts.iter().any(|b| b.frame.is_none()), "damaged copies are listed as not read");
         assert_eq!(r.press_near(0), Some(0));
         assert_eq!(r.press_near(r.length_us()), Some(9));
+    }
+
+    /// Frames stand where they were sent, for as long as their bits take: also those at a protocol's other timing, of a
+    /// decoder whose timing is twice the clock, with long pauses in them, and reported from inside the next copy.
+    #[test]
+    fn frames_are_as_long_as_their_bits() {
+        for (file, protocol, ms) in [
+            // (Two copies stand 1.2 ms apart there, and mostly one of them was read.)
+            ("fiat/more/2022_fiat_panda_close.sub", "Fiat V1", 15..80),
+            ("honda/honda_v1_ferrari_10_10.sub", "Honda V6", 200..300),
+            ("gates/more/megacode_raw.sub", "MegaCode", 100..160),
+            // (A wake-up of some 60 ms and more stands in front of these.)
+            ("fiat/2010_fiat_bravo_s_croce_433_88_am650.sub", "Fiat V0", 80..140),
+        ] {
+            let Some(r) = library(file) else { return };
+            let long: Vec<u64> = r.frames.iter().filter(|f| f.protocol.starts_with(protocol)).map(|f| (f.end_us - f.start_us) / 1000).collect();
+            assert!(!long.is_empty() && long.iter().all(|l| ms.contains(l)), "{file}: {long:?} ms");
+        }
+    }
+
+    /// The last half bit of a frame is in the pause behind it. Its last bit is found there, also when the decoder was done
+    /// with the last pulse.
+    #[test]
+    fn the_last_bit_is_found_in_the_pause() {
+        for (file, protocol, bits) in [
+            ("vag/more/audi_a3_p8_20tl.sub", "VAG", 80),
+            ("mazda/more/20x_long_lock_b.sub", "Mazda V2", 63),
+            ("gm/2016_holden_barina_au.sub", "Chevrolet V0", 96),
+            ("mazda/more/mazda_key5_10x_trunk.sub", "Mazda V1", 71),
+        ] {
+            let Some(r) = library(file) else { return };
+            let of = |i: &usize| r.frames[*i].protocol.split(" [").next() == Some(protocol);
+            let lines: Vec<(usize, usize)> = (0..r.frames.len()).filter(of).filter_map(|i| r.line(i)).map(|l| (l.count, l.missing)).collect();
+            // (One copy among them can be damaged.)
+            let whole = lines.iter().filter(|(there, missing)| there + missing == bits).count();
+            assert!(lines.len() > 5 && whole * 20 >= lines.len() * 19, "{file}: {lines:?}");
+        }
     }
 
     /// A press is shown by a copy that came in whole, wherever it stands among the damaged ones.

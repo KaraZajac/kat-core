@@ -5,9 +5,11 @@ use crate::analysis::reverse::{self, Rules};
 use crate::analysis::signal::{self, KnownTiming, Row, RowKind, SignalReport, Source};
 use crate::analysis::timing::LineCoding;
 use crate::capture::{ModulationType, RfModulation, StoredLevelDuration};
+use crate::lines::{Line, Symbol};
 use crate::protocols::{self, ProtocolTiming};
 use crate::radio::LevelDuration;
 use crate::recording::{registry, Recording};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -363,6 +365,7 @@ fn silence(rec: &Recording, a: &Range<usize>, b: &Range<usize>) -> u32 {
 /// Cut parts into bursts: a pause of `pause_us` or more ends one. Copies with a shorter pause between them are one
 /// burst; tones of one length are left out.
 pub fn slices(rec: &Recording, parts: &[Part], of: &[usize], pause_us: u32) -> Vec<Slice> {
+    let usual = usual_pause(rec, parts, of);
     let mut out = Vec::new();
     for &part in of {
         let Some(p) = parts.get(part) else { continue };
@@ -374,15 +377,28 @@ pub fn slices(rec: &Recording, parts: &[Part], of: &[usize], pause_us: u32) -> V
             }
         }
         for run in runs {
-            let pauses = run.clone().filter(|&i| !rec.pulses[i].level && rec.pulses[i].duration_us >= pause_us);
+            // At the pauses, and where the decoder began with the next frame when there is no pause before it, or a receiver's
+            // noise fills it. (A clean one that would usually be cut at is not, when a longer one is asked for.)
+            let mut cuts: Vec<usize> = run.clone().filter(|&i| !rec.pulses[i].level && rec.pulses[i].duration_us >= pause_us).collect();
+            let begins = |f: usize| {
+                // The gap before its first pulse; a frame's place can begin with that gap.
+                let start = rec.frames[f].pulses.start;
+                let gap = start.checked_sub(usize::from(rec.pulses[start].level)).filter(|i| run.contains(i))?;
+                (rec.pulses[gap].duration_us < usual).then_some(gap)
+            };
+            cuts.extend(p.copies.iter().filter_map(|c| c.frame).filter_map(begins));
+            cuts.sort_unstable();
+            cuts.dedup();
             let mut from = run.start;
-            for to in pauses.chain([run.end]) {
+            for to in cuts.into_iter().chain([run.end]) {
                 // From its first pulse to its last.
                 let first = (from..to).find(|&i| rec.pulses[i].level);
                 let last = (from..to).rev().find(|&i| rec.pulses[i].level);
                 if let (Some(a), Some(z)) = (first, last) {
                     let end = without_noise(rec, a..z + 1);
-                    if end - a >= MIN_SLICE && !even(&stored(rec, a..end)) {
+                    // A long wake-up can hide the frame behind it, but not from a decoder.
+                    let frame = || p.copies.iter().filter_map(|c| c.frame).any(|f| (a.saturating_sub(1)..=end).contains(&(rec.frames[f].pulses.end - 1)));
+                    if end - a >= MIN_SLICE && (!even(&stored(rec, a..end)) || frame()) {
                         out.push(Slice { part, pulses: a..end });
                     }
                 }
@@ -403,6 +419,39 @@ pub fn slices(rec: &Recording, parts: &[Part], of: &[usize], pause_us: u32) -> V
     if many(&other) * 2 >= many(&own) {
         let mut other = other.into_iter();
         out.retain(|_| other.next() == Some(false));
+    }
+    out
+}
+
+/// Where the frames that a decoder read begin in these slices ([`reverse::read_by`]). `lines`: the bits of the frames that
+/// were looked at, kept for the next time; finding them takes a while.
+pub fn frames_at(rec: &Recording, parts: &[Part], slices: &[Slice], lines: &mut HashMap<usize, Option<Line>>) -> Vec<Option<reverse::FrameAt>> {
+    let mut at = |s: &Slice, f: usize| -> Option<reverse::FrameAt> {
+        let line = lines.entry(f).or_insert_with(|| rec.line(f).filter(|l| l.matched)).as_ref()?;
+        let (from, to) = (rec.starts[s.pulses.start], rec.starts[s.pulses.end]);
+        let signal = &rec.frames[f].signal;
+        let long = signal.data_count_bit.min(64);
+        let lost = (0..line.missing).map(|k| (signal.data >> (long - 1 - k) & 1 == 1, None));
+        // A frame with a pause in it can have begun in the slice before.
+        let there = |b: &Symbol| (b.start_us + b.end_us >= 2 * from && b.start_us < to).then_some(b.start_us as f64 - from as f64);
+        let bits: Vec<(bool, Option<f64>)> = lost.chain(line.frame().iter().map(|b| (b.bit, there(b)))).collect();
+        let sure = bits.iter().take(long).enumerate().take_while(|(k, b)| (signal.data >> (long - 1 - k) & 1 == 1) == b.0).count();
+        let damaged = rec.frames[f].check == Some(false);
+        bits.iter().any(|b| b.1.is_some()).then_some(reverse::FrameAt { bits, sure, damaged })
+    };
+    let of = |s: &Slice| {
+        let own = parts[s.part].copies.iter().filter_map(|c| c.frame);
+        let mut own = own.filter(|&f| rec.frames[f].pulses.start < s.pulses.end && rec.frames[f].pulses.end > s.pulses.start);
+        own.find_map(|f| at(s, f))
+    };
+    let mut out: Vec<Option<reverse::FrameAt>> = slices.iter().map(of).collect();
+    // First bits that none of the frames has are not lost: they are sent in another way (the sync byte of Mazda V1).
+    if out.iter().flatten().count() > 1 {
+        let never = out.iter().flatten().map(|at| at.bits.iter().take_while(|b| b.1.is_none()).count()).min().unwrap_or(0);
+        for at in out.iter_mut().flatten() {
+            at.bits.drain(..never);
+            at.sure = at.sure.saturating_sub(never);
+        }
     }
     out
 }
@@ -848,26 +897,71 @@ mod tests {
         }
     }
 
-    /// Beside each press of this remote there are more short bursts of another kind than copies of its frame, which has 64
-    /// bits: the bits are lined up by the frame. In a recording with few of them nothing is left out.
+    /// Where a frame's place begins with the pause before it, the copy before keeps its last pulse.
     #[test]
-    fn what_is_far_shorter_than_the_frames_does_not_line_them_up() {
-        let read = |file: &str| {
-            let rec = library(file)?;
+    fn a_copy_is_cut_at_the_pause() {
+        let Some(rec) = library("renault/more/unlock_20_longpress.sub") else { return };
+        let all = parts(&rec);
+        let of = kinds(&rec, &all).into_iter().find(|of| all[of[0]].press.is_some()).unwrap();
+        let slices = slices(&rec, &all, &of, usual_pause(&rec, &all, &of));
+        let read = |s: &Slice| rec.frames.iter().any(|f| f.pulses.start < s.pulses.end && f.pulses.end > s.pulses.start);
+        let behind: Vec<u32> = slices.iter().filter(|s| read(s)).filter_map(|s| rec.pulses.get(s.pulses.end)).map(|p| p.duration_us).collect();
+        assert!(behind.len() > 40 && behind.iter().filter(|us| **us > 1000).count() * 10 >= behind.len() * 9, "{behind:?}");
+    }
+
+    /// The first bits of some of this Fiat key's frames were lost in the receiver. The sync byte of a Mazda is in none of its
+    /// frames, because it is not sent as bits: nothing was lost there.
+    #[test]
+    fn only_what_other_frames_have_is_lost() {
+        for (file, lost) in [("fiat/more/fiatv1_100_trunk.sub", true), ("mazda/more/mazda_key5_10x_trunk.sub", false)] {
+            let Some(rec) = library(file) else { return };
             let all = parts(&rec);
-            let of = kinds(&rec, &all).remove(0);
+            let of = kinds(&rec, &all).into_iter().find(|of| all[of[0]].press.is_some()).unwrap();
             let slices = slices(&rec, &all, &of, usual_pause(&rec, &all, &of));
-            let bursts: Vec<reverse::Burst> = slices.iter().map(|s| reverse::Burst { pulses: stored(&rec, s.pulses.clone()), press: s.part }).collect();
+            let at = frames_at(&rec, &all, &slices, &mut HashMap::new());
+            assert!(at.iter().flatten().count() > 5, "{file}");
+            assert_eq!(at.iter().flatten().any(|at| at.bits[0].1.is_none()), lost, "{file}");
+        }
+    }
+
+    /// The bits of a remote's presses stand in the columns its decoder gives them, whatever else is on the air: beside
+    /// more short bursts than frames (the first two), with a receiver's noise in the pauses between the copies, and with
+    /// frames whose first bits came in damaged.
+    #[test]
+    fn the_bits_are_lined_up_by_the_frames_that_were_read() {
+        for (file, columns, whole) in [
+            ("bmw/more/bmw_x20_lock.sub", 64, 20),
+            ("vag/more/2008_2015_audi_a4_bcm2_trunk.sub", 96, 19),
+            ("bmw/more/mini_k2_20unlock.sub", 82, 39),
+            // (From the frame's first bit, although some of the first are lost here.)
+            ("fiat/more/fiatv1_100_trunk.sub", 104, 80),
+            ("fiat/more/2022_fiat_panda_close.sub", 104, 17),
+        ] {
+            let Some(rec) = library(file) else { return };
+            let all = parts(&rec);
+            let of = kinds(&rec, &all).into_iter().find(|of| all[of[0]].press.is_some()).unwrap();
+            let slices = slices(&rec, &all, &of, usual_pause(&rec, &all, &of));
+            let bursts = |slices: &[Slice]| -> Vec<reverse::Burst> {
+                slices.iter().map(|s| reverse::Burst { pulses: stored(&rec, s.pulses.clone()), press: s.part }).collect()
+            };
             let clock = measure(&rec, &all[of[0]]).clock.map(|c| (c.tick_us, c.skew_us));
-            let rules = rules(&rec, &all, &of, &bursts, clock)?;
+            let rules = rules(&rec, &all, &of, &bursts(&slices), clock).unwrap();
             let slices = cut_repeats(&rec, slices, &rules);
-            let bursts: Vec<reverse::Burst> = slices.iter().map(|s| reverse::Burst { pulses: stored(&rec, s.pulses.clone()), press: s.part }).collect();
-            Some((slices.iter().map(|s| s.pulses.len()).min().unwrap(), reverse::read(&bursts, &rules).columns))
-        };
-        let Some((shortest, columns)) = read("bmw/more/bmw_x20_lock.sub") else { return };
-        assert!(shortest > 60 && columns == 64, "{shortest} pulses, {columns} columns");
-        let (shortest, columns) = read("bmw/more/mini_k1_20lock.sub").unwrap();
-        assert!(shortest < 40 && columns >= 80, "{shortest} pulses, {columns} columns");
+            let at = frames_at(&rec, &all, &slices, &mut HashMap::new());
+            let table = reverse::read_by(&bursts(&slices), &rules, &at);
+            let presses: Vec<usize> = slices.iter().map(|s| s.part).collect();
+            let frames = reverse::frames(&table, &presses);
+            assert_eq!(table.columns, columns, "{file}");
+            assert!(frames.len() >= whole, "{file}: {} frames", frames.len());
+            // The remote's number is where it is in every frame that was read whole.
+            let kept: Vec<_> = table.rows.iter().zip(&at).filter(|(_, at)| at.as_ref().is_some_and(|at| !at.damaged)).collect();
+            let same = |c: usize| {
+                let ones = kept.iter().filter(|(r, _)| r.get(c).flatten() == Some(true)).count();
+                let zeros = kept.iter().filter(|(r, _)| r.get(c).flatten() == Some(false)).count();
+                ones.min(zeros) * 20 <= ones + zeros
+            };
+            assert!((0..columns).filter(|&c| same(c)).count() >= 12, "{file}");
+        }
     }
 
     #[test]
@@ -889,7 +983,10 @@ mod tests {
     }
 
     fn library(file: &str) -> Option<Recording> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("IMPORTS").join(file);
+        let imports = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("IMPORTS");
+        let path = imports.join(file);
+        // Without the library there is nothing to test; with it, the name is wrong.
+        assert!(path.exists() || !imports.join("vag").exists(), "{file} is not in the library");
         path.exists().then(|| crate::recording::open(&path).unwrap())
     }
 

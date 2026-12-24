@@ -32,11 +32,11 @@ fiat/more/2016_2025_alfa_romeo_giulia_unlock.sub | 433920000 | Fiat V2 | x101 | 
 fiat/more/2016_2025_alfa_romeo_stelvio_lock.sub | 433920000 | Fiat V2 | x80 | 20 distinct | fnv=D9C2C04B00A29B39
 fiat/more/2016_2025_alfa_romeo_stelvio_trunk.sub | 433920000 | Fiat V2 | x80 | 20 distinct | fnv=AB21CF381C196B15
 fiat/more/2016_2025_alfa_romeo_stelvio_unlock.sub | 433920000 | Fiat V2 | x79 | 20 distinct | fnv=4A2B9E59E63417FF
-fiat/more/2017_1_raw_fca_fiat_2024.sub | 433920000 | Fiat V1 | x56 | 21 distinct | fnv=0F10CFDB557A04EC
-fiat/more/2017_2_raw_fca_fiat_2024.sub | 433920000 | Fiat V1 | x39 | 15 distinct | fnv=3131E98E168D48A8
-fiat/more/2022_fiat_panda_close.sub | 433920000 | Fiat V1 | x24 | 14 distinct | fnv=CFFF75366EC280BB
-fiat/more/2022_fiat_panda_open.sub | 433920000 | Fiat V1 | x37 | 15 distinct | fnv=F434D1E4F780169E
-fiat/more/2022_fiat_panda_trunk.sub | 433920000 | Fiat V1 | x35 | 15 distinct | fnv=0AD018A542FBACAC
+fiat/more/2017_1_raw_fca_fiat_2024.sub | 433920000 | Fiat V1 | x65 | 30 distinct | fnv=B94105AB3BB89413
+fiat/more/2017_2_raw_fca_fiat_2024.sub | 433920000 | Fiat V1 | x43 | 19 distinct | fnv=166AFD9B25F2F470
+fiat/more/2022_fiat_panda_close.sub | 433920000 | Fiat V1 | x27 | 17 distinct | fnv=B88AB8DD68434778
+fiat/more/2022_fiat_panda_open.sub | 433920000 | Fiat V1 | x43 | 21 distinct | fnv=748734D0D233A786
+fiat/more/2022_fiat_panda_trunk.sub | 433920000 | Fiat V1 | x44 | 24 distinct | fnv=F3CA765E31BF076B
 fiat/more/big_sidorovich.sub | 433920000 | key | Fiat V1 | data=175E1D628456F/104 extra=183D2463A6D sn=75E1D628 btn=4 cnt=15B crc=1 tx=1
 fiat/more/fca_fob_lock.sub | 433920000 | key | Fiat V2 | data=1D3CD5143FFBB/112 extra=F794A9EB68F9 sn=D3CD5143 btn=2 cnt=21A crc=0 tx=1
 fiat/more/fca_fob_trunk_x10.sub | 433920000 | Fiat V2 | x40 | 10 distinct | fnv=6D47B49D1B2F23C1
@@ -45,12 +45,12 @@ fiat/more/fiat_panda_raw_trunk.sub | 433920000 | Fiat V1 | x27 | 3 distinct | fn
 fiat/more/fiat_v1_kurwa_aptechka.sub | 433920000 | key | Fiat V1 | data=175E1D6282393/104 extra=18089C6B2A7 sn=75E1D628 btn=2 cnt=E4 crc=1 tx=1
 fiat/more/fiat_v1_quantum_artefact.sub | 433889000 | key | Fiat V1 | data=175E1D628238F/104 extra=1899E3546A2 sn=75E1D628 btn=2 cnt=E3 crc=1 tx=1
 fiat/more/fiat_v1_quantum_breeky.sub | 433920000 | key | Fiat V1 | data=175E1D628239B/104 extra=1839AA0462D sn=75E1D628 btn=2 cnt=E6 crc=1 tx=1
-fiat/more/fiatv1_100_close.sub | 433940000 | Fiat V1 | x54 | 54 distinct | fnv=DE1FBC77BEFB73FA
-fiat/more/fiatv1_100_open.sub | 433940000 | Fiat V1 | x67 | 67 distinct | fnv=CB732CCE2695ED8E
-fiat/more/fiatv1_100_trunk.sub | 433940000 | Fiat V1 | x64 | 64 distinct | fnv=554E906CD258764C
-fiat/more/giulietta_close.sub | 433920000 | Fiat V1 | x50 | 20 distinct | fnv=07731A97A8D07FEE
-fiat/more/giulietta_open.sub | 433920000 | Fiat V1 | x50 | 20 distinct | fnv=43F921206FBCA2C9
-fiat/more/giulietta_trunk.sub | 433920000 | Fiat V1 | x55 | 20 distinct | fnv=B42276E86F601617
+fiat/more/fiatv1_100_close.sub | 433940000 | Fiat V1 | x69 | 69 distinct | fnv=18C5C99803E2BE74
+fiat/more/fiatv1_100_open.sub | 433940000 | Fiat V1 | x79 | 79 distinct | fnv=58C30D32590AA3D0
+fiat/more/fiatv1_100_trunk.sub | 433940000 | Fiat V1 | x83 | 83 distinct | fnv=776A6362201A01F9
+fiat/more/giulietta_close.sub | 433920000 | Fiat V1 | x55 | 25 distinct | fnv=584243F1B66BEC70
+fiat/more/giulietta_open.sub | 433920000 | Fiat V1 | x59 | 29 distinct | fnv=675A5A6126ACD42B
+fiat/more/giulietta_trunk.sub | 433920000 | Fiat V1 | x62 | 27 distinct | fnv=AF5B3664502A47C2
 fiat/more/great_kot.sub | 433920000 | key | Fiat V1 | data=175E1D6282567/104 extra=184DC58567E sn=75E1D628 btn=2 cnt=159 crc=1 tx=1
 fiat/more/liquid_juzyk.sub | 433920000 | key | Fiat V1 | data=175E1D628156B/104 extra=18FD926C6A2 sn=75E1D628 btn=1 cnt=15A crc=1 tx=1
 fiat/more/ooo.sub | 433920000 | key | Fiat V1 | data=175E1D628255F/104 extra=1878E9CD653 sn=75E1D628 btn=2 cnt=157 crc=1 tx=1
@@ -61,9 +61,9 @@ fiat/more/raw_fiat_trunk_3holds.sub | 433920000 | Fiat V1 | x41 | 3 distinct | f
 fiat/more/raw_panda_open_3holds.sub | 433920000 | Fiat V1 | x42 | 3 distinct | fnv=387056285C326D1D
 fiat/more/raw_panda_trunk_4taps.sub | 433920000 | Fiat V1 | x25 | 4 distinct | fnv=FA85C8FADBB5D676
 fiat/more/unstable_fiat_v1.sub | 433920000 | Fiat V1 | x289 | 17 distinct | fnv=95C3B6819A7DAD8C
-fiat/more/unstable_fiat_v1_2.sub | 433920000 | Fiat V1 | x198 | 11 distinct | fnv=26E3A6967192AD2E
-fiat/more/unstable_fiat_v1_3.sub | 433920000 | Fiat V1 | x156 | 5 distinct | fnv=B3EEEDF2A49F3A4E
-ford/more/2010_ford_ka_open.sub | 433920000 | Fiat V1 | x52 | 20 distinct | fnv=CF65B8AC8CC63F69
+fiat/more/unstable_fiat_v1_2.sub | 433920000 | Fiat V1 | x201 | 11 distinct | fnv=86E69DB94B4C25A6
+fiat/more/unstable_fiat_v1_3.sub | 433920000 | Fiat V1 | x157 | 5 distinct | fnv=7048A966C4CCDC62
+ford/more/2010_ford_ka_open.sub | 433920000 | Fiat V1 | x56 | 24 distinct | fnv=6CA71E74EED5DDEF
 ford/more/2011_ford_2015_f3.sub | 433920000 | Ford V1 | x3 | 3 distinct | fnv=C104EE500346D4EE
 ford/more/2017_ford_c_max_key_lock.sub | 434254000 | key | Ford V3 | data=B1D311B832FE97/104 extra=3CC6F36AD0 sn=B1D311B8 btn=1 cnt=68C3 crc=0 tx=0
 ford/more/2017_ford_c_max_l10_u4.sub | 434250000 | Ford V3 | x28 | 14 distinct | fnv=066E5480C555C083
@@ -534,24 +534,24 @@ vag/more/audi_a3_p8_20ts.sub | 434390000 | VAG | x40 | 20 distinct | fnv=AD5294B
 vag/more/audi_a3_p8_20us.sub | 434390000 | VAG | x60 | 30 distinct | fnv=D1354B760E6EF539
 vag/more/audi_a3_p8_30ul.sub | 434390000 | VAG | x96 | 25 distinct | fnv=236EE5296E0A0A16
 vag/more/audi_v1.sub | 433920000 | key | refused: no decoder reads "Audi V1" key files (64 bits)
-vag/more/audi_v1_100x_close.sub | 433920000 | Fiat V1 | x365 | 101 distinct | fnv=9B970426C30F04AC
-vag/more/audi_v1_100x_trunk.sub | 433920000 | Fiat V1 | x363 | 100 distinct | fnv=6562B0B2AC51FA12
-vag/more/audi_v1_105x_close.sub | 433920000 | Fiat V1 | x295 | 37 distinct | fnv=C9F0188736B2314B
-vag/more/audi_v1_19641x_unlock.sub | 433920000 | Fiat V1 | x198 | 48 distinct | fnv=3C63289C2DE844B1
-vag/more/audi_v1_2128x_unlock.sub | 433920000 | Fiat V1 | x178 | 53 distinct | fnv=B327596D09FB657A
-vag/more/audi_v1_299x_close.sub | 433920000 | Fiat V1 | x266 | 63 distinct | fnv=38C5F46B025E6743
-vag/more/audi_v1_309x_close.sub | 433920000 | Fiat V1 | x256 | 65 distinct | fnv=3DCD6745153CB4BE
-vag/more/audi_v1_30x_close.sub | 433920000 | Fiat V1 | x148 | 30 distinct | fnv=9F2AABD7D9A1DE32
-vag/more/audi_v1_30x_trunk.sub | 433920000 | Fiat V1 | x147 | 30 distinct | fnv=C7837965FB08BAE6
-vag/more/audi_v1_3233x_unlock.sub | 433920000 | Fiat V1 | x191 | 45 distinct | fnv=0B76F017531D96C9
-vag/more/audi_v1_344x_close.sub | 433920000 | Fiat V1 | x1446 | 361 distinct | fnv=EADA165883C05DBB
-vag/more/audi_v1_4412x_unlock.sub | 433920000 | Fiat V1 | x193 | 60 distinct | fnv=FEBA4043AB045996
-vag/more/audi_v1_only_close.sub | 433920000 | Fiat V1 | x62 | 13 distinct | fnv=5705AA48A77EA849
-vag/more/audi_v1_only_open.sub | 433920000 | Fiat V1 | x44 | 9 distinct | fnv=F7986D89146F1E2D
-vag/more/audi_v1_only_trunk.sub | 433920000 | Fiat V1 | x52 | 11 distinct | fnv=1A1ADE2031723E58
-vag/more/audi_v1_touareg.sub | 433920000 | Fiat V1 | x99 | 20 distinct | fnv=30E2FABF6B830D10
-vag/more/audi_v1_touareglock.sub | 433920000 | Fiat V1 | x285 | 61 distinct | fnv=B9681CECC28879C6
-vag/more/audi_v1_touareglock_long.sub | 433920000 | Fiat V1 | x83 | 17 distinct | fnv=0D464B64AFA5DFE8
+vag/more/audi_v1_100x_close.sub | 433920000 | Fiat V1 | x461 | 187 distinct | fnv=88293E45E6182647
+vag/more/audi_v1_100x_trunk.sub | 433920000 | Fiat V1 | x446 | 175 distinct | fnv=6C14DE8B0F5EEC58
+vag/more/audi_v1_105x_close.sub | 433920000 | Fiat V1 | x366 | 70 distinct | fnv=F185F50D197F6B05
+vag/more/audi_v1_19641x_unlock.sub | 433920000 | Fiat V1 | x243 | 93 distinct | fnv=0690580DC96F8FE6
+vag/more/audi_v1_2128x_unlock.sub | 433920000 | Fiat V1 | x227 | 95 distinct | fnv=472767E23DDCFB60
+vag/more/audi_v1_299x_close.sub | 433920000 | Fiat V1 | x353 | 117 distinct | fnv=016C4B7D5BB9D57B
+vag/more/audi_v1_309x_close.sub | 433920000 | Fiat V1 | x326 | 114 distinct | fnv=96B12286CD649E7C
+vag/more/audi_v1_30x_close.sub | 433920000 | Fiat V1 | x177 | 58 distinct | fnv=45EAB7DEF2528E31
+vag/more/audi_v1_30x_trunk.sub | 433920000 | Fiat V1 | x178 | 60 distinct | fnv=23B5297313F78DB1
+vag/more/audi_v1_3233x_unlock.sub | 433920000 | Fiat V1 | x237 | 89 distinct | fnv=BB48B1F3C8AB0C1D
+vag/more/audi_v1_344x_close.sub | 433920000 | Fiat V1 | x1944 | 697 distinct | fnv=9AB7D289A051B61E
+vag/more/audi_v1_4412x_unlock.sub | 433920000 | Fiat V1 | x215 | 77 distinct | fnv=41D4991EBCAE74AC
+vag/more/audi_v1_only_close.sub | 433920000 | Fiat V1 | x76 | 26 distinct | fnv=F8B9F2D9A6019C89
+vag/more/audi_v1_only_open.sub | 433920000 | Fiat V1 | x53 | 18 distinct | fnv=58C398AFD9002A43
+vag/more/audi_v1_only_trunk.sub | 433920000 | Fiat V1 | x63 | 22 distinct | fnv=AF566942C5E5CC63
+vag/more/audi_v1_touareg.sub | 433920000 | Fiat V1 | x118 | 38 distinct | fnv=AEE9B18476E67A1F
+vag/more/audi_v1_touareglock.sub | 433920000 | Fiat V1 | x342 | 110 distinct | fnv=814236B715C6BC9C
+vag/more/audi_v1_touareglock_long.sub | 433920000 | Fiat V1 | x100 | 34 distinct | fnv=B8AEDA3275BEB6A3
 vag/more/audi_v3_r1_lock.sub | 868350000 | Audi V3 | x10 | 10 distinct | fnv=0C30B753B49B4B72
 vag/more/audi_v3_r1_unlock.sub | 868350000 | Audi V3 | x10 | 10 distinct | fnv=6B99D1AF047954E9
 vag/more/audi_v3_r2_lock.sub | 868350000 | Audi V3 | x10 | 10 distinct | fnv=96CD1175996A419A

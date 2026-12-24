@@ -594,6 +594,8 @@ mod tests {
         // remotes, and the library's own Hyundai key), as Hyundai's below does (kia_v2.rs).
         ("Kia V2", "buttons", "0=Other,1=Lock,2=Unlock,3=Trunk,4=Panic,5-8=Other,9=Trunk,10-255=Other"),
         ("Fiat V1", "rf", "AM/FM"),
+        // The frame many of its remotes send when the button is let go.
+        ("Fiat V1", "buttons", "0=Release,1=Close,2=Trunk,3=Other,4=Lock,5-7=Other,8=Unlock,9-255=Other"),
         // Flipper-ARF and FoxFW flag Subaru AM + FM (ProtoPirate AM; November 2026).
         ("Subaru", "rf", "AM/FM"),
         ("Hyundai", "buttons", "0=Other,1=Lock,2=Unlock,3-8=Other,9=Trunk,10-255=Other"),

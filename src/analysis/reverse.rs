@@ -115,6 +115,17 @@ pub struct Burst {
     pub press: usize,
 }
 
+/// A frame that KAT's decoder has read in a burst: its bits, and when each of them begins (µs from the burst's first pulse).
+/// Some are known and not there: the first ones came in damaged, or the frame has a pause in it and goes on in the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameAt {
+    pub bits: Vec<(bool, Option<f64>)>,
+    /// So many of them, from the first, are what the decoder read; those behind them were read from the pulses once more.
+    pub sure: usize,
+    /// Its check failed: some of its bits are wrong, and another copy of the press is to be believed.
+    pub damaged: bool,
+}
+
 /// The bits of one burst, and the column its first one stands in.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Row {
@@ -126,12 +137,27 @@ pub struct Row {
     pub pulses: Vec<usize>,
     /// The bits of the whole burst that make sense, with those before the first column and after the last.
     pub sound: usize,
+    /// Its frame failed its check ([`FrameAt::damaged`]).
+    pub damaged: bool,
+    /// What each column is where a decoder has read the frame, also where the bit came in damaged, or the bits stand in the
+    /// wrong columns behind one that was lost. Empty: no frame of this burst is known.
+    pub told: Vec<Bit>,
 }
 
 impl Row {
     /// The bit in a column; None: the burst has none there.
     pub fn get(&self, column: usize) -> Option<Bit> {
         self.bits.get(column.checked_sub(self.at)?).copied()
+    }
+
+    /// The bit in a column as the decoder read it, or else as it is there.
+    pub fn bit(&self, column: usize) -> Bit {
+        self.told.get(column).copied().flatten().or_else(|| self.get(column)?)
+    }
+
+    /// The same of all the bits it has.
+    pub fn known(&self) -> Vec<Bit> {
+        (self.at..self.at + self.bits.len()).map(|c| self.bit(c)).collect()
     }
 }
 
@@ -169,6 +195,10 @@ const END: i64 = 12;
 const MARK: i64 = 16;
 /// The same bit this often at the beginning is a wake-up.
 const WAKE_UP: usize = 10;
+/// A bit of a burst and one of the frame in it are the same one when they begin so many clocks apart at most.
+const NEAR_BIT: f64 = 0.4;
+/// What is shown at most of what stands before a frame that a decoder has read: a sync word, and the end of the wake-up.
+const BEFORE: usize = 48;
 
 /// One tick of a burst: its level, and whether it can be half of a bit: the middle of a pause cannot.
 type Tick = (bool, bool);
@@ -296,7 +326,13 @@ fn on_ticks(ticks: &[Tick], r: &Rules) -> Vec<(Bit, usize)> {
         let b = bit(k);
         bits.push((b, k));
         // Behind a sync mark the bits can stand half a bit further.
-        k = if b.is_some() { k + 2 } else { phase((k + 1..k + 4).find(|&i| bit(i).is_some()).unwrap_or(k + 3)) };
+        let next = if b.is_some() { k + 2 } else { phase((k + 1..k + 4).find(|&i| bit(i).is_some()).unwrap_or(k + 3)) };
+        // One bad pulse can spoil the two bits it is a part of; a mark, which has three ticks of one level, is one.
+        let mark = |i: usize| ticks[i..].starts_with(&[(ticks[i].0, true), (ticks[i].0, false), (ticks[i].0, true)]);
+        if next == k + 4 && next <= last && !(k.saturating_sub(2)..next).any(mark) {
+            bits.push((None, k + 2));
+        }
+        k = next;
     }
     bits
 }
@@ -398,6 +434,57 @@ impl Packed {
     }
 }
 
+/// How many columns after row `model` row `i` begins, by what they share.
+fn place(rows: &[Vec<(Bit, usize)>], packed: &[Packed], i: usize, model: usize) -> isize {
+    let long = |i: usize| rows[i].len() as isize;
+    // Bursts mostly begin or end together: elsewhere it takes more to be believed. Of two places that are as good the
+    // nearer.
+    let ends = long(model) - long(i);
+    let usual = |o: isize| if o == ends { END } else if o == 0 { BEGIN } else { 0 };
+    (-long(i).min(400)..=long(model).min(400)).max_by_key(|&o| (packed[model].agreement(&packed[i], o) + usual(o), -o.abs())).unwrap_or(0)
+}
+
+/// How many bits of a burst stand before a frame, by when each of the frame's bits begins; fewer than none when its first
+/// ones are not in the burst. Each says so for itself, and most are right: here and there the reading loses a bit, and in a
+/// wake-up it can be half a bit off.
+fn before(places: &[(Bit, f64, f64)], frame: &FrameAt, clock_us: f64) -> Option<isize> {
+    let near = NEAR_BIT * clock_us;
+    let mut votes: Vec<(isize, usize)> = Vec::new();
+    let mut k = 0;
+    let there = || frame.bits.iter().enumerate().filter_map(|(n, b)| Some((n, b.1?)));
+    for (n, us) in there() {
+        k += places[k..].iter().take_while(|b| b.1 < us - near).count();
+        if places.get(k).is_none_or(|b| b.0.is_none() || b.1 > us + near) {
+            continue;
+        }
+        let before = k as isize - n as isize;
+        match votes.iter_mut().find(|v| v.0 == before) {
+            Some(v) => v.1 += 1,
+            None => votes.push((before, 1)),
+        }
+    }
+    // (By the wrong rules hardly two of them say the same.)
+    votes.into_iter().max_by_key(|v| v.1).filter(|v| v.1 * 4 >= there().count()).map(|v| v.0)
+}
+
+/// The column each row begins in when the frames in some of them are known (`begins`: the place in the row): their frames
+/// begin in one column. The others are lined up with a known one, of the same press if there is one.
+fn offsets_by(rows: &[Vec<(Bit, usize)>], presses: &[usize], begins: &[Option<isize>]) -> Vec<isize> {
+    let packed: Vec<Packed> = rows.iter().map(|r| Packed::of(&r.iter().map(|b| b.0).collect::<Vec<_>>())).collect();
+    let holes = |i: usize| rows[i].iter().filter(|b| b.0.is_none()).count();
+    let model = |of: &dyn Fn(usize) -> bool| (0..rows.len()).filter(|&i| begins[i].is_some() && of(i)).min_by_key(|&i| (holes(i), i));
+    let any = model(&|_| true);
+    (0..rows.len())
+        .map(|i| {
+            if let Some(begins) = begins[i] {
+                return -begins;
+            }
+            let Some(m) = model(&|k| presses[k] == presses[i]).or(any) else { return 0 };
+            place(rows, &packed, i, m) - begins[m].unwrap_or(0)
+        })
+        .collect()
+}
+
 /// Where each row's first bit stands against the first bit of one of them. `presses`: what each is a copy of.
 fn offsets(rows: &[Vec<(Bit, usize)>], presses: &[usize], line_up: LineUp) -> Vec<isize> {
     let long = |i: usize| rows[i].len() as isize;
@@ -417,13 +504,6 @@ fn offsets(rows: &[Vec<(Bit, usize)>], presses: &[usize], line_up: LineUp) -> Ve
                 let bad = |i: usize| rows[i].iter().filter(|b| b.0.is_none()).count() * 4 + rows[i].len().abs_diff(usual) + if rows[i].is_empty() { 1_000 } else { 0 };
                 of.iter().copied().min_by_key(|&i| bad(i)).unwrap_or(0)
             };
-            let place = |i: usize, model: usize| {
-                // Bursts mostly begin or end together: elsewhere it takes more to be believed. Of two places that are
-                // as good the nearer.
-                let ends = long(model) - long(i);
-                let usual = |o: isize| if o == ends { END } else if o == 0 { BEGIN } else { 0 };
-                (-long(i).min(400)..=long(model).min(400)).max_by_key(|&o| (packed[model].agreement(&packed[i], o) + usual(o), -o.abs())).unwrap_or(0)
-            };
             // The copies of a press are the same: each against the best of them, and those against each other.
             let mut copies: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
             for (i, p) in presses.iter().enumerate().take(rows.len()) {
@@ -436,9 +516,9 @@ fn offsets(rows: &[Vec<(Bit, usize)>], presses: &[usize], line_up: LineUp) -> Ve
             }
             let first = model(&models);
             for (c, &m) in copies.values().zip(&models) {
-                let press = if m == first { 0 } else { place(m, first) };
+                let press = if m == first { 0 } else { place(rows, &packed, m, first) };
                 for &i in c {
-                    out[i] = press + if i == m { 0 } else { place(i, m) };
+                    out[i] = press + if i == m { 0 } else { place(rows, &packed, i, m) };
                 }
             }
             out
@@ -448,12 +528,37 @@ fn offsets(rows: &[Vec<(Bit, usize)>], presses: &[usize], line_up: LineUp) -> Ve
 
 /// Read bursts by the rules, and line them up.
 pub fn read(bursts: &[Burst], r: &Rules) -> Table {
+    read_by(bursts, r, &[])
+}
+
+/// [`read`], where a decoder has read frames in some of the bursts: those are lined up by their frames, and the others by
+/// what they share with them.
+pub fn read_by(bursts: &[Burst], r: &Rules, frames: &[Option<FrameAt>]) -> Table {
     let mut rows: Vec<Vec<(Bit, usize)>> = bursts.iter().map(|b| whole(&b.pulses, r)).collect();
     if r.code == Code::Manchester {
         one_wake_up(&mut rows);
     }
     let presses: Vec<usize> = bursts.iter().map(|b| b.press).collect();
-    let mut offsets = offsets(&rows, &presses, r.line_up);
+    // The place in each row where its frame begins; before the row when it begins with bits that are not there. And when
+    // the row's bits begin.
+    let mut begins: Vec<Option<isize>> = vec![None; rows.len()];
+    let mut when: Vec<Vec<f64>> = vec![Vec::new(); rows.len()];
+    if r.line_up == LineUp::Shared {
+        for (i, at) in frames.iter().enumerate().take(rows.len()).filter_map(|(i, f)| Some((i, f.as_ref()?))) {
+            let places = places(&bursts[i].pulses, r);
+            let Some(before) = before(&places, at, r.clock_us) else { continue };
+            when[i] = places.iter().map(|b| b.1).collect();
+            let lost = at.bits.iter().take_while(|b| b.1.is_none()).count();
+            if lost > 0 {
+                // What was read in the place of those bits is not the frame's.
+                let there = (before + lost as isize).clamp(0, rows[i].len() as isize) as usize;
+                rows[i][..there].iter_mut().for_each(|b| b.0 = None);
+            }
+            begins[i] = Some(before);
+        }
+    }
+    let known: Vec<usize> = (0..rows.len()).filter(|&i| begins[i].is_some()).collect();
+    let mut offsets = if known.is_empty() { offsets(&rows, &presses, r.line_up) } else { offsets_by(&rows, &presses, &begins) };
     let least = offsets.iter().zip(&rows).filter(|(_, r)| !r.is_empty()).map(|(o, _)| *o).min().unwrap_or(0);
     offsets.iter_mut().for_each(|o| *o = (*o - least).max(0));
     let columns = offsets.iter().zip(&rows).map(|(o, r)| *o as usize + r.len()).max().unwrap_or(0);
@@ -463,6 +568,8 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
     let speaks = |i: &usize| [true, false].iter().all(|v| rows[*i].iter().any(|b| b.0 == Some(*v)));
     let speaking: Vec<usize> = (0..rows.len()).filter(speaks).collect();
     let speaking = if speaking.is_empty() { (0..rows.len()).collect() } else { speaking };
+    // Where frames are known they say how long the table is.
+    let speaking = if known.is_empty() { speaking } else { known };
     let there = |c: usize| speaking.iter().filter_map(|&i| get(i, c)).count();
     let most = |c: usize, what: &dyn Fn(&Bit) -> bool| {
         let n = speaking.iter().filter_map(|&i| get(i, c)).filter(|b| what(&b.0)).count();
@@ -470,6 +577,9 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
     };
     // Not before half of the bursts have begun, and not on when nearly all have ended.
     let begun = (0..columns).find(|&c| there(c) * 2 >= speaking.len()).unwrap_or(0);
+    // Where the frames are known, not long before them: a wake-up can be several times as long as they are.
+    let frame = speaking.iter().find_map(|&i| usize::try_from(offsets[i] + begins[i]?).ok());
+    let begun = frame.map_or(begun, |c| begun.max(c.saturating_sub(BEFORE)));
     let columns = (0..columns).rev().find(|&c| there(c) * 5 >= speaking.len()).map_or(0, |c| c + 1);
     // Nor from where on nothing makes sense in most: the wake-up of the next frame, sent right behind this one.
     let none = |c: usize| most(c, &|b| b.is_none());
@@ -486,6 +596,8 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
         }
         let same = if c > from { run(from) } else { 0 };
         let long = c - from.min(c) - if same >= WAKE_UP { same.min(c - from) } else { 0 };
+        // (Or the one that the frame begins in, where that is known.)
+        let long = if frame.is_some_and(|f| (from..c).contains(&f)) { usize::MAX } else { long };
         if long > longest {
             (mark, longest) = (from.checked_sub(1).filter(|m| from > begun && none(*m)), long);
         }
@@ -516,16 +628,47 @@ pub fn read(bursts: &[Burst], r: &Rules) -> Table {
         same += k + run(next + k);
     }
     if same >= WAKE_UP && columns - first - same >= WAKE_UP {
-        (first, before) = (first + same, Before::WakeUp(same));
+        // The first bits of a frame can be like the wake-up: where it is known to begin, it begins.
+        let to = frame.map_or(first + same, |f| f.clamp(first, first + same));
+        if to - first >= WAKE_UP {
+            let long = (0..to).rev().take_while(|&c| value(c) == value(to - 1)).count();
+            (first, before) = (to, Before::WakeUp(long.max(to - first)));
+        }
     }
     let first = (first as i64 + i64::from(r.shift)).clamp(0, columns as i64) as usize;
     let cut = rows.iter().zip(&offsets).map(|(row, o)| {
         let o = *o as usize;
         let shown = first.saturating_sub(o).min(row.len())..columns.saturating_sub(o).min(row.len());
         let (bits, pulses) = row.get(shown.clone()).unwrap_or(&[]).iter().copied().unzip();
-        Row { at: o.saturating_sub(first), first: shown.start, bits, pulses, sound: row.iter().filter(|b| b.0.is_some()).count() }
+        Row { at: o.saturating_sub(first), first: shown.start, bits, pulses, sound: row.iter().filter(|b| b.0.is_some()).count(), ..Row::default() }
     });
-    let rows: Vec<Row> = cut.collect();
+    let mut cut: Vec<Row> = cut.collect();
+    for (i, row) in cut.iter_mut().enumerate() {
+        let (Some(frame), Some(begins)) = (frames.get(i).and_then(Option::as_ref), begins[i]) else { continue };
+        row.damaged = frame.damaged;
+        // The bit of the frame that belongs in a column, with its number.
+        let from = offsets[i] + begins - first as isize;
+        let of = |c: usize| usize::try_from(c as isize - from).ok().and_then(|n| Some((n, *frame.bits.get(n)?)));
+        // In the table they can be the other way round. (Behind a bit that was lost the others are in the wrong place.)
+        let (n, same) = (0..columns - first).filter_map(|c| Some(row.get(c)?? == of(c)?.1.0)).fold((0, 0), |(n, s), same| (n + 1, s + usize::from(same)));
+        let turned = same * 2 < n;
+        if n == 0 || same.max(n - same) * 4 < n * 3 {
+            continue;
+        }
+        // Behind the decoder's word the row's own bit is better, if it stands where that bit of the frame is.
+        let stands = |c: usize, us: f64| {
+            let own = usize::try_from((c + first) as isize - offsets[i]).ok().and_then(|k| when[i].get(k));
+            own.is_some_and(|own| (own - us).abs() <= NEAR_BIT * r.clock_us)
+        };
+        let told = |c: usize| {
+            let (n, (bit, us)) = of(c)?;
+            let own = row.get(c).flatten().filter(|_| n >= frame.sure && us.is_some_and(|us| stands(c, us)));
+            Some(own.unwrap_or(bit != turned))
+        };
+        let told: Vec<Bit> = (0..columns - first).map(told).collect();
+        row.told = told;
+    }
+    let rows = cut;
     Table { columns: rows.iter().filter(|r| !r.bits.is_empty()).map(|r| r.at + r.bits.len()).max().unwrap_or(0), rows, before }
 }
 
@@ -545,9 +688,11 @@ pub struct Columns {
 /// Each press with its cleanest copy's row, in the order of the rows.
 fn cleanest(table: &Table, presses: &[usize]) -> Vec<(usize, usize)> {
     let mut best: Vec<(usize, usize)> = Vec::new();
+    // What it has no bit for, or, where a decoder has read the frame, another one than that.
     let holes = |row: usize| {
         let r = &table.rows[row];
-        table.columns - r.bits.iter().flatten().count()
+        let own = |c: &usize| r.get(*c).flatten().is_some_and(|b| r.told.get(*c).copied().flatten().is_none_or(|told| told == b));
+        (r.damaged, table.columns - (0..table.columns).filter(own).count())
     };
     for (row, &press) in presses.iter().enumerate().take(table.rows.len()) {
         match best.iter_mut().find(|b| b.0 == press) {
@@ -559,16 +704,43 @@ fn cleanest(table: &Table, presses: &[usize]) -> Vec<(usize, usize)> {
     best
 }
 
+/// A press, its row, and that row's bits from the first column on.
+pub type Whole = (usize, usize, Vec<bool>);
+
 /// The frames that can be compared with each other: of each press the cleanest copy, from the first column to where
-/// nearly all of them reach. With each the press and the row. `presses`: the press each row is a copy of.
-pub fn frames(table: &Table, presses: &[usize]) -> Vec<(usize, usize, Vec<bool>)> {
+/// most of them end. With each the press and the row. `presses`: the press each row is a copy of.
+pub fn frames(table: &Table, presses: &[usize]) -> Vec<Whole> {
+    frame_sets(table, presses).swap_remove(0)
+}
+
+/// [`frames`], and, where that is another place, the same to where nearly all presses reach: a bit less, of more of them.
+pub fn frame_sets(table: &Table, presses: &[usize]) -> Vec<Vec<Whole>> {
     let best = cleanest(table, presses);
-    let ends = |row: usize| table.rows[row].bits.iter().take_while(|b| b.is_some()).count() * usize::from(table.rows[row].at == 0);
+    // Bits that came in damaged are known all the same where a decoder read them.
+    let bit = |row: usize, c: usize| table.rows[row].bit(c);
+    let ends = |row: usize| {
+        let n = (0..table.columns).take_while(|&c| bit(row, c).is_some()).count();
+        let own = (0..n).filter(|&c| table.rows[row].get(c).flatten().is_some()).count();
+        if own * 4 >= n * 3 { n } else { 0 }
+    };
     let mut reach: Vec<usize> = best.iter().map(|b| ends(b.1)).filter(|n| *n >= 8).collect();
     reach.sort_unstable();
-    let bits = reach.get(reach.len() / 5).copied().unwrap_or(0);
-    let whole = best.into_iter().filter(|b| bits > 0 && ends(b.1) >= bits);
-    whole.map(|(press, row)| (press, row, table.rows[row].bits.iter().take(bits).flatten().copied().collect())).collect()
+    // Those that came in damaged end anywhere, and the others all at one bit: that is where the frame ends. If hardly two
+    // end together, as many bits of as many presses as there are.
+    let ending = |n: usize| reach.iter().filter(|r| **r == n).count();
+    let end = reach.iter().copied().max_by_key(|&n| (ending(n), n)).filter(|&n| ending(n) > 1 && ending(n) * 5 >= reach.len());
+    let most = || (0..reach.len()).max_by_key(|&i| (reach.len() - 1 - i) * reach[i]).map_or(0, |i| reach[i]);
+    let end = end.unwrap_or_else(most);
+    let nearly = reach.get(reach.len() / 5).copied().unwrap_or(0);
+    let to = |bits: usize| -> Vec<Whole> {
+        let whole = best.iter().filter(|b| bits > 0 && ends(b.1) >= bits);
+        whole.map(|&(press, row)| (press, row, (0..bits).filter_map(|c| bit(row, c)).collect())).collect()
+    };
+    let mut sets = vec![to(end)];
+    if nearly != end {
+        sets.push(to(nearly));
+    }
+    sets
 }
 
 /// Look at what each column does. `presses`: the press each row is a copy of. `button`: what was pressed, where that
@@ -937,7 +1109,7 @@ pub struct Fit {
     pub bad: usize,
     /// The share of the bursts' pulses that bits which do make sense are made of.
     pub covered: f64,
-    /// The share of the bits that are the same in the copies of a press; 1 when there is one copy of each.
+    /// The share of the bits that are the same in the copies of a press; those of the first copy count as such.
     pub alike: f64,
 }
 
@@ -981,7 +1153,12 @@ pub fn judge(bursts: &[Burst], r: &Rules, table: &Table) -> Fit {
         } else {
             b.iter().filter(|p| p.level).count() as f64
         };
-        let Some(other) = (0..i).rev().find(|&j| bursts[j].press == bursts[i].press).map(|j| &rows[j]) else { continue };
+        let Some(other) = (0..i).rev().find(|&j| bursts[j].press == bursts[i].press).map(|j| &rows[j]) else {
+            // Nothing speaks against the only copy of a press: one press with two bursts of different kinds does not say
+            // much where all others have one.
+            (both, same) = (both + row.bits.len() as f64, same + row.bits.len() as f64);
+            continue;
+        };
         for c in 0..table.columns {
             if let (Some(a), Some(b)) = (row.get(c), other.get(c)) {
                 both += 1.0;
@@ -1134,14 +1311,17 @@ pub fn guess(bursts: &[Burst], hint: Option<Code>, clock: Option<(f64, f64)>) ->
 /// as the decoder has them. Any Manchester signal can be read as differential Manchester too, and only one of the two is what
 /// was sent: a checksum of the one is not whole in the other. None: no rules give these bits.
 pub fn guess_as(bursts: &[Burst], hint: Option<Code>, clock: Option<(f64, f64)>, word: &[bool]) -> Option<Rules> {
-    // (As few as these can be there by chance. Of a long word the beginning is enough: a decoder can leave bits out.)
-    let word = &word[..word.len().min(40)];
-    if word.len() < 20 || word.iter().all(|b| *b == word[0]) {
+    // (As few as these can be there by chance. Of a long word a part is enough: a decoder can leave bits out, and its first
+    // ones can stand before the first column.)
+    let long = word.len().min(40);
+    let parts: Vec<&[bool]> = word.windows(long.max(1)).step_by(8).filter(|w| w.iter().any(|b| *b != w[0])).collect();
+    if long < 20 || parts.is_empty() {
         return None;
     }
     let as_it_is = |rules: Rules| -> Option<Rules> {
         let table = read(bursts, &rules);
-        let has = |over: bool| table.rows.iter().take(12).any(|r| r.bits.windows(word.len()).any(|w| w.iter().zip(word).all(|(a, b)| *a == Some(*b != over))));
+        let is = |w: &[Bit], word: &[bool], over: bool| w.iter().zip(word).all(|(a, b)| *a == Some(*b != over));
+        let has = |over: bool| table.rows.iter().take(12).any(|r| r.bits.windows(long).any(|w| parts.iter().any(|word| is(w, word, over))));
         if has(false) { Some(rules) } else if has(true) { Some(Rules { flip: !rules.flip, ..rules }) } else { None }
     };
     let some = sample(bursts);
@@ -1485,6 +1665,84 @@ mod tests {
             assert_eq!(values(&row.bits), bits(DATA[b.press] | 1 << 47 | 1, 48), "{r:?}");
         }
         written_is_read(&all, &r);
+    }
+
+    /// A pulse that a receiver made far too long spoils both bits it is a part of. They are two unknown bits, not one:
+    /// everything behind them stays in its column.
+    #[test]
+    fn a_bad_pulse_moves_nothing_behind_it() {
+        let bits: Vec<bool> = (0..64).map(|i| 0x9C5E_31A7_4D26_B8F1u64 >> (63 - i) & 1 == 1).collect();
+        let rules = Rules { code: Code::Manchester, flip: false, clock_us: 100.0, skew_us: 0.0, beside: Beside::Fixed(0.0), line_up: LineUp::Starts, shift: 0 };
+        let clean = wire(&[(&halves(&bits), 0)], 100, 0);
+        let mut seen = 0;
+        for i in (4..clean.len() - 4).filter(|&i| clean[i].duration_us == 200) {
+            let mut bad = clean.clone();
+            bad[i].duration_us = 240;
+            let read: Vec<Bit> = whole(&bad, &rules).into_iter().map(|b| b.0).collect();
+            assert_eq!(read.len(), bits.len(), "pulse {i}");
+            let wrong: Vec<usize> = (0..bits.len()).filter(|&k| read[k] != Some(bits[k])).collect();
+            assert!(wrong.iter().all(|&k| read[k].is_none()) && wrong.len() == 2 && wrong[1] == wrong[0] + 1, "pulse {i}: {wrong:?}");
+            seen += 1;
+        }
+        assert!(seen > 15);
+    }
+
+    /// Each bit of a frame says where the frame is, and most are right, whatever the reading lost at its beginning.
+    #[test]
+    fn most_bits_say_where_the_frame_is() {
+        let place = |from: f64| (Some(true), from, from + 200.0);
+        // Three bits before the frame, which begins at 600; its second bit was lost.
+        let read: Vec<(Bit, f64, f64)> = [0.0, 200.0, 400.0, 600.0].into_iter().chain((0..20).map(|n| 1000.0 + 200.0 * f64::from(n))).map(place).collect();
+        let frame = |late: f64| FrameAt { bits: (0..22).map(|n| (true, Some(600.0 + late + 200.0 * f64::from(n)))).collect(), sure: 22, damaged: false };
+        assert_eq!(before(&read, &frame(0.0), 100.0), Some(2));
+        // With two bits that are known and not there, the frame begins two bits earlier.
+        let mut longer = frame(0.0);
+        longer.bits.splice(0..0, [(true, None), (false, None)]);
+        assert_eq!(before(&read, &longer, 100.0), Some(0));
+        // Half a bit off everywhere, or far too few of them: nothing is known.
+        assert_eq!(before(&read, &frame(100.0), 100.0), None);
+        assert_eq!(before(&read[..2], &frame(0.0), 100.0), None);
+        assert_eq!(before(&[], &frame(0.0), 100.0), None);
+    }
+
+    /// Bursts whose frames a decoder has read are lined up by them, whatever stands before the frames; the first bits of one
+    /// came in damaged, and one of two copies failed its check. A copy that was not read is lined up with the one that was.
+    #[test]
+    fn bursts_are_lined_up_by_the_frames_that_were_read() {
+        let code = |n: u64| 0x9C5E << 32 | (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32);
+        let burst = |before: &str, data: u64, from: usize, press: usize| {
+            let bits: Vec<bool> = before.chars().map(|c| c == '1').chain((from..48).map(|i| data >> (47 - i) & 1 == 1)).collect();
+            Burst { pulses: wire(&[(&halves(&bits), 0)], 250, 0), press }
+        };
+        let at = |before: &str, data: u64, missing: usize, damaged: bool| {
+            let us = |n: usize| (n >= missing).then(|| (before.len() + n - missing) as f64 * 500.0);
+            Some(FrameAt { bits: (0..48).map(|n| (data >> (47 - n) & 1 == 1, us(n))).collect(), sure: 48, damaged })
+        };
+        let bursts = [
+            burst("101101", code(1), 0, 0),
+            burst("10", code(1) ^ 1 << 20, 0, 0),
+            burst("1110010111010", code(2), 0, 1),
+            burst("1001", code(3), 7, 2),
+            burst("1011", code(3), 0, 2),
+        ];
+        let frames = [at("101101", code(1), 0, false), at("10", code(1) ^ 1 << 20, 0, true), at("1110010111010", code(2), 0, false), at("1001", code(3), 7, false), None];
+        let rules = Rules { code: Code::Manchester, flip: false, clock_us: 250.0, skew_us: 0.0, beside: Beside::Fixed(0.0), line_up: LineUp::Shared, shift: 0 };
+        let table = read_by(&bursts, &rules, &frames);
+        // The column of the frames' first bit, and what each row has from there on.
+        let first = |row: usize, n: u64| {
+            let r = &table.rows[row];
+            let want: Vec<Bit> = (0..48).rev().map(|i| Some(code(n) >> i & 1 == 1)).collect();
+            (0..r.bits.len()).find(|&k| r.bits[k..].starts_with(&want[8..])).map(|k| r.at + k - 8)
+        };
+        let column = first(0, 1).unwrap();
+        assert_eq!([first(2, 2), first(3, 3), first(4, 3)], [Some(column); 3], "{table:?}");
+        // What was read in the place of the lost bits is not the frame's, and the damaged copy does not stand for its press.
+        assert!((0..column + 7).all(|c| table.rows[3].get(c).flatten().is_none()));
+        // But the decoder knows them.
+        assert!((0..48).all(|n| table.rows[3].bit(column + n) == Some(code(3) >> (47 - n) & 1 == 1)) && table.rows[4].told.is_empty());
+        assert!(table.rows[1].damaged && !table.rows[0].damaged);
+        let best: Vec<(usize, usize)> = columns(&table, &[0, 0, 1, 2, 2], |_| None).presses;
+        assert_eq!(best, [(0, 0), (1, 2), (2, 4)]);
     }
 
     /// A long wake-up reads as ones or as zeros, by the half bit the reading began with: the data behind it stands in the

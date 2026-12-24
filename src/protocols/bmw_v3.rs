@@ -114,7 +114,7 @@ fn native_buttons(_name: &str, code: u8) -> Option<&'static str> {
         (0, 0x8) => "Lock",
         (0, 0x4) => "Unlock",
         (0, 0x2) => "Trunk",
-        (0, 0x0) => "Release",
+        (0, 0x0) => super::RELEASE,
         _ => "Other",
     })
 }

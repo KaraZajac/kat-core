@@ -3,6 +3,46 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.6.0] - 2026-12-23
+
+### Added
+
+- **Fiat V1: "Release".** Many remotes with this frame (Audi, VW Touareg, Fiat, Ford Ka, Opel Vectra) send one more when the
+  button is let go: the press's counter and button 0. The references drop it, and so did this decoder: 1,014 in 28
+  recordings of the library. It is not encoder-capable, makes no key file, and `hitag2_hell::frame_of` refuses it.
+- `protocols::RELEASE`, `Capture::is_release` and `Frame::is_release`: whether a frame is one of these, also of BMW/Mini V3
+  and BMW FZV.
+
+### Fixed
+
+- **Fiat V1: a frame whose beginning was damaged is read from its end.** The first 16 bits are the same in every frame. When
+  the 88 behind them are whole, the XOR is right and the last 4 of the 16 came through, it is that frame. Of the 300
+  presses in three recordings 231 are read (185 before), each new one with a counter that was missing between its
+  neighbours, and no recording of another remote gives a frame.
+- `recording`: a frame stands where it was sent, for as long as its bits take. The place of 1,583 frames in the library was a
+  few pulses at their end: the decoder reported them from inside the next copy, has another timing than the one they came
+  in, or they have long pauses in them (Honda V6, a third of Fiat V1, MegaCode, Fiat V0). Three are left. Where a decoder
+  is done before the burst ends, the frame's place runs on to the pause.
+- `Recording::line`: the last bit of a frame is found when its last half is in the pause behind the frame. All bits of
+  34,980 frames are found now (26,838 before).
+- `lines`: a frame whose first bits came in damaged is found by its end, and `Line::missing` says how many bits it lacks.
+- `analysis::reverse::read_by` and `parts::frames_at`: bursts are lined up by the frames that a decoder has read in them, bit
+  by bit, no longer by what they seem to share. The table begins with the frame's first bit, and bits that came in damaged
+  are known by what the decoder read (`Row::bit`). Bursts are cut where the frames begin when a receiver's noise fills the
+  pauses. Of the copies of a press one whose check holds, and in which the most bits are right, stands for it.
+- `analysis::reverse`: a pulse that came in far too long spoils two bits of a Manchester signal. They were one unknown bit in
+  the table, and everything behind them stood one column off. A stray burst beside single copies no longer decides which
+  line code a signal has, and frames are compared up to where most of them end, not where nearly all still reach.
+- `analysis::check`: `find_in` looks in frames of two lengths, and in parts of them: one damaged frame hid the checksum of
+  all others. Four different frames are needed now; in three it found some that are none.
+- `edit::press`: a burst that holds several copies was written once for each of them, and the signal was up to three times
+  as long as the recorded one. Copies that are sent inverted, that slipped, or that stand behind a long wake-up kept the
+  old bits. (Copies that count themselves and have a checksum that is not found still can: ask the decoders.)
+- With all of these the checksum finder is sure of the checksum of 147 of the library's remotes (87 before), among them those
+  of Audi V3 and Ford V1 (JLR), which the decoders know, and two that they do not: Chevrolet V0 (the sum of the 11 bytes
+  before it and 0x68) and BMW (CRC-8, 0x1D). Of 1,165 presses that are written anew the decoders read 1,092 as they were
+  (1,041 of 1,155 before).
+
 ## [1.5.1] - 2026-12-23
 
 ### Fixed

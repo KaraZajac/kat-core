@@ -59,7 +59,7 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     encryption: "Rolling Code",
     make: "BMW",
     category: Category::Vehicle,
-    buttons: Some(|_, code| (code == 0).then_some("Release")),
+    buttons: Some(|_, code| (code == 0).then_some(super::RELEASE)),
     presets: &[&AM650],
 };
 

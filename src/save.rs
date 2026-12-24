@@ -184,6 +184,8 @@ mod tests {
     fn library(file: &str) -> Option<Recording> {
         let path = Path::new("IMPORTS").join(file);
         if !path.exists() {
+            // Without the library there is nothing to test; with it, the name is wrong.
+            assert!(!Path::new("IMPORTS/vag").exists(), "{file} is not in the library");
             eprintln!("Skip: {} not found", path.display());
             return None;
         }

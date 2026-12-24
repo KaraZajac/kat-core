@@ -67,8 +67,8 @@
 //! Buttons (C names): 0x1 Close, 0x2 Trunk, 0x4 Lock, 0x8 Unlock. `control` is a 10-bit counter,
 //! `hop` the 32-bit HITAG2 authenticator (see `hitag2::fiat_bcm_authenticator`).
 //!
-//! Gating (`fiat_v1_frame_valid`): raw[0..2] == 00 01, XOR byte, button ∈ {1,2,4,8}, UID not
-//! 0x00000000 / 0xFFFFFFFF. Duplicate suppression (`last_raw_data`) is kept but cleared by
+//! Gating (`fiat_v1_frame_valid`): raw[0..2] == 00 01, XOR byte, button ∈ {1,2,4,8} (in KAT also 0, see
+//! "Release"), UID not 0x00000000 / 0xFFFFFFFF. Duplicate suppression (`last_raw_data`) is kept but cleared by
 //! `reset()`, exactly as in the C reset (so in KAT's registry, which resets every decoder after a
 //! hit, each repeat is reported).
 //!
@@ -122,6 +122,27 @@
 //! unread begin with pulses under 100 µs (the receiver settling). The IMPORTS recordings give the
 //! same frames under both windows; in 19 of the `more/` recordings KAT reads more copies of them
 //! (1418 → 1446 in the largest).
+//!
+//! ## Release (KAT)
+//! Many of the remotes end a press with one more frame: the same UID and counter, button 0, a hop of
+//! its own. It comes when the button is let go, 6 s after the press began in
+//! `audi_v1_touareglock_long.sub`. The references take the four buttons only and drop it. KAT lists it
+//! as "Release", to be seen: 1,014 in 28 recordings (Audi and VW Touareg keys, the 2022 Panda, the
+//! Giulietta, 2024 Fiats, a Ford Ka, an Opel Vectra), all but 4 of them with the counter of a press read
+//! in the same file. It is no command, so it is not sent, makes no key file, and "Recover key (HiTag2)"
+//! does not pair it. (The remote of the 300 presses, the Porsche Cayenne's and the Nissan Qashqai's
+//! send none.)
+//!
+//! ## Damaged beginnings (KAT)
+//! What a receiver spoils is the beginning of a transmission, while it settles, and the remote of the
+//! 300 presses sends its full frame once a press. The first 16 bits are the same in every frame, so
+//! nothing is lost with them: at the pause behind a frame whose beginning was cut off, the 88 bits from
+//! the UID to the XOR byte are taken, when the XOR is right and the last 4 of the 16 came through. That
+//! reads 46 more of the 300 presses (185 → 231), each with the one counter value missing between its
+//! neighbours. Over the whole library (IMPORTS, 2026-12) every frame gained is of a remote that is read
+//! in the same file, with a counter that fits. With fewer than 4 of the bits 15 more would be read; a
+//! foreign burst of just this length and clock passes by chance once in some 3,300 with 4, once in 400
+//! with 1.
 //!
 //! ## Key files (`subghz_protocol_decoder_fiat_v1_serialize` / `_deserialize`)
 //! KAT writes ProtoPirate's lines: Protocol "Fiat V1", Bit 102 (the C's logical bits), Key =
@@ -182,6 +203,7 @@ fn native_buttons(_name: &str, code: u8) -> Option<&'static str> {
         0x8 => "Unlock",
         0x2 => "Trunk",
         0x1 => "Close",
+        BUTTON_NONE => super::RELEASE,
         _ => "Other",
     })
 }
@@ -189,6 +211,10 @@ fn native_buttons(_name: &str, code: u8) -> Option<&'static str> {
 const WIRE_BITS: usize = 104;
 const WIRE_BYTES: usize = 13;
 const WIRE_CELLS: usize = WIRE_BITS * 2;
+/// The bits every frame begins with (`00 01`), and how many of them, the last ones, must have come
+/// through in a frame that is read from its end.
+const START_BITS: usize = 16;
+const START_LEAST: usize = 4;
 /// `FIAT_V1_LOGICAL_BITS`: the key file's Bit (the 104 wire bits without the 2 tail bits).
 const LOGICAL_BITS: usize = 102;
 /// `FIAT_V1_DEFAULT_TAIL_BITS`: a key file without Raw / Tail Bits.
@@ -351,6 +377,8 @@ const ARF_L4_TAILS: [[u8; 2]; 20] = [
     [0x99, 0x00],
 ];
 
+/// No button: the frame sent when one is let go (module doc, "Release").
+const BUTTON_NONE: u8 = 0x0;
 const BUTTON_CLOSE: u8 = 0x1;
 const BUTTON_TRUNK: u8 = 0x2;
 const BUTTON_LOCK: u8 = 0x4;
@@ -439,6 +467,39 @@ impl CellWindow {
     }
 }
 
+impl CellWindow {
+    /// A frame whose beginning did not come through, read from its end (module doc, "Damaged
+    /// beginnings"): the 88 bits from the remote's number to the check are whole, and so are the last
+    /// [`START_LEAST`] of the 16 before them, which are the same in every frame. `behind`: cells that
+    /// stand behind the frame.
+    fn read_end(&self, behind: usize, invert: bool) -> Option<[u8; WIRE_BYTES]> {
+        let bits = WIRE_BITS - START_BITS + START_LEAST;
+        // (With all its cells it would have been read whole: it is another protocol's.)
+        if self.count >= WIRE_CELLS || self.count < 2 * bits + behind {
+            return None;
+        }
+        let from = self.count - behind - 2 * bits;
+        let mut raw = [0u8; WIRE_BYTES];
+        raw[1] = 0x01;
+        for i in 0..bits {
+            let (first, second) = (self.cell(from + 2 * i), self.cell(from + 2 * i + 1));
+            if first == second {
+                return None;
+            }
+            let (bit, index) = (first != invert, WIRE_BITS - bits + i);
+            if index < START_BITS {
+                // The last of the 16 is the only 1.
+                if bit != (index == START_BITS - 1) {
+                    return None;
+                }
+            } else if bit {
+                raw[index >> 3] |= 1 << (7 - (index & 7));
+            }
+        }
+        Some(raw)
+    }
+}
+
 /// Fields of a 13-byte Fiat V1 frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -509,15 +570,22 @@ impl FiatV1Decoder {
         }
     }
 
-    /// `fiat_v1_frame_valid`.
+    /// `fiat_v1_frame_valid`: a frame of one of the four buttons. What is sent, saved as a key file or
+    /// has its key looked for is one of these.
     pub(super) fn frame_valid(raw: &[u8; WIRE_BYTES]) -> bool {
+        Self::button_valid(raw[6] >> 4) && Self::frame_whole(raw)
+    }
+
+    /// The frame of a button that was let go (KAT; the references drop it).
+    pub(super) fn is_release(raw: &[u8; WIRE_BYTES]) -> bool {
+        raw[6] >> 4 == BUTTON_NONE && Self::frame_whole(raw)
+    }
+
+    fn frame_whole(raw: &[u8; WIRE_BYTES]) -> bool {
         if raw[0] != 0x00 || raw[1] != 0x01 {
             return false;
         }
         if Self::frame_xor(raw) != raw[12] {
-            return false;
-        }
-        if !Self::button_valid(raw[6] >> 4) {
             return false;
         }
         let uid = Self::fields(raw).uid;
@@ -721,8 +789,9 @@ impl FiatV1Decoder {
             crc_valid: true,
             data,
             data_count_bit: WIRE_BITS,
-            // A resolved key gives fresh frames; otherwise ARF's byte-identical replay.
-            encoder_capable: true,
+            // A resolved key gives fresh frames; otherwise ARF's byte-identical replay. A release
+            // is no command.
+            encoder_capable: Self::button_valid(f.button),
             extra: Some(tail40 | ((variant as u64) << EXTRA_VARIANT_SHIFT)),
             protocol_display_name: None,
         }
@@ -748,7 +817,7 @@ impl FiatV1Decoder {
     /// Commit a candidate window (`fiat_v1_commit`). `Ok(Some)` = new frame, `Ok(None)` = valid
     /// duplicate (accepted silently, as in C), `Err(())` = invalid.
     fn commit(&mut self, raw: [u8; WIRE_BYTES], variant: u8) -> Result<Option<DecodedSignal>, ()> {
-        if !Self::frame_valid(&raw) {
+        if !Self::frame_valid(&raw) && !Self::is_release(&raw) {
             return Err(());
         }
         if self.last_raw == Some(raw) {
@@ -764,6 +833,21 @@ impl FiatV1Decoder {
             if let Some(raw) = self.windows[variant].read_frame(invert) {
                 if let Ok(result) = self.commit(raw, variant as u8) {
                     return result;
+                }
+            }
+        }
+        None
+    }
+
+    /// The pause behind a frame whose beginning was damaged: read it from its end. The low cell just
+    /// pushed for the pause is its last half bit, or, when it ended high, already behind it.
+    fn try_end(&mut self, variant: usize) -> Option<DecodedSignal> {
+        for behind in 0..=1 {
+            for invert in [false, true] {
+                if let Some(raw) = self.windows[variant].read_end(behind, invert) {
+                    if let Ok(result) = self.commit(raw, variant as u8) {
+                        return result;
+                    }
                 }
             }
         }
@@ -798,7 +882,7 @@ impl FiatV1Decoder {
                 }
             } else {
                 if !level && duration >= BOUNDARY_MIN_US {
-                    let decoded = self.push_cell(variant, false);
+                    let decoded = self.push_cell(variant, false).or_else(|| self.try_end(variant));
                     if result.is_none() {
                         result = decoded;
                     }
@@ -1336,6 +1420,110 @@ mod tests {
             assert_eq!(d.data, sig.data);
             assert_eq!(d.extra, sig.extra);
             assert!(d.crc_valid && d.encoder_capable, "known key must verify");
+        }
+    }
+
+    /// The end of a frame's transmission from bit `from` on, behind pulses too short for any bit, as a
+    /// receiver gives it that was still settling; then the pause, which takes a last low half with it.
+    fn from_bit(raw: &[u8; WIRE_BYTES], variant: u8, from: usize) -> Vec<LevelDuration> {
+        let te = VARIANT_TIMING[variant as usize].0;
+        let cells = (from..WIRE_BITS).flat_map(|i| {
+            let bit = raw[i >> 3] >> (7 - (i & 7)) & 1 != 0;
+            [bit, !bit]
+        });
+        let mut signal = Vec::new();
+        let first = raw[from >> 3] >> (7 - (from & 7)) & 1 != 0;
+        for i in 0..6 {
+            signal.push(LevelDuration::new((i % 2 == 0) == first, 40));
+        }
+        cells.for_each(|c| FiatV1Decoder::enc_add_level(&mut signal, c, te));
+        FiatV1Decoder::enc_add_level(&mut signal, false, ENC_GAP_US[variant as usize]);
+        signal
+    }
+
+    /// A frame whose beginning was lost is the frame, as long as 4 of the 16 bits that are always the
+    /// same are there: at both timings, and whether its last bit ends high or low.
+    #[test]
+    fn a_frame_is_read_from_its_end() {
+        for variant in [VARIANT_A, VARIANT_B] {
+            for (control, last) in [(0x0C3u16, 0), (0x0C4, 1), (0x1F7, 1), (0x000, 0)] {
+                // (A hop that is no remote's; the last bit is the XOR byte's.)
+                let raw = (0..64).map(|n| FiatV1Decoder::build_raw(0x06FF_1C2E, BUTTON_TRUNK, control, 0x51C3_A96Bu32.wrapping_mul(2 * n + 1), 2)).find(|r| r[12] & 1 == last).unwrap();
+                let read = |signal: &[LevelDuration]| decode_all(&mut FiatV1Decoder::new(), signal);
+                for from in 1..=30 {
+                    let got = read(&from_bit(&raw, variant, from));
+                    let there = from <= START_BITS - START_LEAST;
+                    assert_eq!(got.len(), usize::from(there), "variant {variant}, control {control:X}, from bit {from}");
+                    if there {
+                        assert_eq!(got[0], FiatV1Decoder::decoded_signal(&raw, variant));
+                    }
+                }
+                // One wrong bit anywhere in it: the XOR, or one of the 4, tells.
+                for bit in 12..WIRE_BITS {
+                    let mut wrong = raw;
+                    wrong[bit >> 3] ^= 0x80 >> (bit & 7);
+                    assert!(read(&from_bit(&wrong, variant, 10)).is_empty(), "variant {variant}, bit {bit}");
+                }
+            }
+        }
+        // As many bits as a frame has, and other ones at the beginning: another protocol's.
+        let mut other = FiatV1Decoder::build_raw(0x06FF_1C2E, BUTTON_TRUNK, 7, 0x51C3_A96B, 2);
+        other[0] = 0xF0;
+        assert!(decode_all(&mut FiatV1Decoder::new(), &from_bit(&other, VARIANT_A, 0)).is_empty());
+    }
+
+    /// The frame that is sent when a button is let go is shown, and nothing else is done with it.
+    #[test]
+    fn a_release_is_shown_and_not_sent() {
+        let dec = FiatV1Decoder::new();
+        for variant in [VARIANT_A, VARIANT_B] {
+            let raw = FiatV1Decoder::build_raw(0x8BE0_FE20, BUTTON_NONE, 0x08D, 0xDF23_59BE, 3);
+            for signal in [upload(&raw, variant), from_bit(&raw, variant, 9)] {
+                let got = decode_all(&mut FiatV1Decoder::new(), &signal);
+                assert_eq!(got.len(), 1);
+                let d = &got[0];
+                assert_eq!((d.serial, d.button, d.counter), (Some(0x8BE0_FE20), Some(0), Some(0x08D)));
+                assert!(d.crc_valid && !d.encoder_capable);
+                assert_eq!(crate::protocols::native_button_name("Fiat V1", 0), Some("Release"));
+                for button in [0x01, 0x02, 0x04, 0x08] {
+                    assert!(dec.encode(d, button).is_none() && dec.encode_button(d, button).is_none());
+                }
+                assert!(dec.to_flipper_key(d).is_none(), "the firmwares take no such file");
+                assert!(!FiatV1Decoder::has_key(d));
+                let why = crate::protocols::hitag2_hell::frame_of("Fiat V1", d).unwrap_err();
+                assert!(why.contains("let go"), "{why}");
+            }
+        }
+    }
+
+    /// The recordings: the counters of each remote go up from press to press, with the frames read from
+    /// their ends among them, and each of the long presses is followed by its release.
+    #[test]
+    fn the_recordings_presses_and_releases() {
+        let codes = |file: &str| -> Option<Vec<(u32, u8, u16)>> {
+            let path = std::path::Path::new("IMPORTS").join(file);
+            if !path.is_file() {
+                eprintln!("Skip: IMPORTS not found (run from crate root)");
+                return None;
+            }
+            let sub = crate::export::flipper::import_sub(&path).unwrap();
+            let mut dec = FiatV1Decoder::new();
+            let read = sub.pairs.iter().filter_map(|p| dec.feed(p.level, p.duration_us).inspect(|_| dec.reset()));
+            let mut codes: Vec<(u32, u8, u16)> = read.map(|d| (d.serial.unwrap(), d.button.unwrap(), d.counter.unwrap())).collect();
+            codes.dedup();
+            Some(codes)
+        };
+        for (file, button, presses) in [("fiatv1_100_close", BUTTON_LOCK, 69), ("fiatv1_100_open", BUTTON_UNLOCK, 79), ("fiatv1_100_trunk", BUTTON_TRUNK, 83)] {
+            let Some(codes) = codes(&format!("fiat/more/{file}.sub")) else { return };
+            assert!(codes.iter().all(|c| (c.0, c.1) == (codes[0].0, button)), "{file}: {codes:X?}");
+            assert!(codes.windows(2).all(|w| w[0].2 < w[1].2) && codes[codes.len() - 1].2 - codes[0].2 < 100, "{file}");
+            assert_eq!(codes.len(), presses, "{file}");
+        }
+        let codes = codes("vag/more/audi_v1_touareglock_long.sub").unwrap();
+        assert_eq!(codes.len(), 34);
+        for press in codes.chunks(2) {
+            assert_eq!((press[0].0, press[0].2, press[1].1), (press[1].0, press[1].2, BUTTON_NONE), "{press:X?}");
+            assert_ne!(press[0].1, BUTTON_NONE);
         }
     }
 
