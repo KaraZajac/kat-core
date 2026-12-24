@@ -38,26 +38,42 @@
 //! `DecodedSignal.button` carries xx (the protocol's own code), `counter` the LOW 16 bits of the
 //! 17-bit counter (the full counter stays in `extra`), `data_count_bit` = 128.
 //!
-//! **The rolling code (analysed, 2026-11-25, 88 real presses of one tester's 433.92 MHz EU
-//! fob):** the 17-bit counter is plaintext and increments by exactly 1 per press (`[47]`
-//! verified to be its LSB — it alternates perfectly over every press); the 47-bit hop is
-//! full-entropy and well-diffused (per-bit frequency ≈0.5, consecutive-frame XOR popcount ≈22.6/47,
-//! every byte near-unique), i.e. a cryptographic MAC, not a counter/LFSR. Its 47/48-bit width rules
-//! out HITAG2/KeeLoq (32-bit) **and** does not match the BMW CAS4 module MAC (40-bit, from the
-//! `5M48H` dump, [`super::bmw_rke`]) — so this frame is a *different* BMW generation from either
-//! module KAT has (not CAS3's HITAG2 `0xCC` frame, not the 40-bit-MAC CAS4). Identifying the exact
-//! generation/cipher needs the fob's FCC ID or a module dump from this car. KAT stays replay-only.
+//! **The frame's bytes and its CRC (KAT).** The remote sends 129 bits, one more than the C reads, and
+//! the bytes begin with the second of them:
+//! ```text
+//! 0 | B3 3D | 5D AD E7 60 | 23 | 12 | 9E 8A | A7 A3 DC 47 61 | 16
+//!     sync    serial        btn  fix  counter  code (40 bits)   CRC
+//! ```
+//! The last byte is a CRC-8 of the 14 before it (all but the first, `B3`): polynomial 0x1D, start
+//! value 0xFF, highest bit first. So the C's 47-bit "hop" is a 40-bit code and the CRC's first 7
+//! bits, and the CRC's last bit is the one behind the C's 128. `IMPORTS/bmw/more/bmw_working.sub`
+//! has 173 frames of one key, 44 presses of three buttons, and the CRC holds in all of them. No
+//! other polynomial and start value fits. Counted from any later byte, the serial left out, it
+//! would need an odd start value; from here it is the usual one. (Of a second key there is no
+//! recording. Up to kat-core 1.6.0 this text said that there is no CRC; KAT-GUI's checksum finder
+//! found it.) KAT checks the 7 bits of it that are in the C's 128.
+//!
+//! **The rolling code (analysed, 2026-11-25, 88 real presses of one tester's 433.92 MHz EU fob):** the
+//! 17-bit counter is plaintext and increments by exactly 1 per press (`[47]` verified to be its LSB — it
+//! alternates perfectly over every press); the code is full-entropy and well-diffused (every byte
+//! near-unique), i.e. a cryptographic MAC, not a counter/LFSR. With the CRC told from it, it is 40 bits
+//! wide. That rules out HITAG2/KeeLoq (32-bit), and it is the width of the BMW CAS4 module's MAC (from
+//! the `5M48H` dump, [`super::bmw_rke`]). It does not prove that this is the CAS4's frame: that needs the
+//! fob's FCC ID or a module dump from this car. KAT stays replay-only.
 //!
 //! **Gating** (`bmw_fields_valid`, all required): preamble 32–280 chips, sync 0x599E/0xA661 found
 //! within 40 header bits, exactly 128 bits, button byte matching the 0x01/0xE7 template with xx≠0,
-//! and fixed byte 0x89. There is no CRC; `crc_valid` reports these structural checks.
+//! and fixed byte 0x89. The C knows no CRC. In KAT `crc_valid` is the gate and the CRC: a frame that
+//! passes the one and not the other is reported as the C does, and as failed.
 //!
 //! **Encoder** (`bmw_get_upload`): the hop is encrypted and no key is available, so — exactly as the
 //! C — it rebuilds the payload from the captured fields (serial, counter and hop unchanged, NO
 //! counter bump) and only re-stamps the button when a Lock/Unlock/Trunk command is requested
 //! (any other command keeps the captured button). Upload: 212 preamble "1" bits, the 128 frame bits
 //! (bit 1 → L,H; bit 0 → H,L; 62µs chips, adjacent levels merged), then a 200ms low gap; the C
-//! yields that upload `BMW_REPEAT_DEFAULT` = 3 times, so the KAT waveform holds 3 copies.
+//! yields that upload `BMW_REPEAT_DEFAULT` = 3 times, so the KAT waveform holds 3 copies. It is the
+//! C's frame, and the C knows no CRC: the last bit of it is not sent, and with another button than
+//! the recorded one the CRC does not fit.
 //!
 //! **Deviations from C**: none on the wire. The C's per-frame `te_last` bookkeeping is unused and
 //! omitted; the Flipper custom-button/global-override plumbing is replaced by KAT's generic button
@@ -73,7 +89,8 @@
 //! doctor's `Key2`) as the low half (zero when absent, as ARF's own load leaves it), an
 //! inverted-sync payload flipped back (`bmw_normalize_stored_payload`), fields parsed from the
 //! payload (the file's Serial/Btn/Cnt are not read back, as in the C). The C loads any payload;
-//! `crc_valid` reports the decoder's structural gate on it.
+//! `crc_valid` reports the decoder's gate and the CRC on it. (Without its second half a frame has
+//! no CRC to check: `info::PARTIAL_CHECK`.)
 
 use super::{DecodedSignal, FlipperKey, ProtocolDecoder, ProtocolTiming};
 use crate::radio::demodulator::LevelDuration;
@@ -120,6 +137,8 @@ const SYNC: u16 = 0x599E;
 const SYNC_INV: u16 = 0xA661;
 const HEADER_HUNT_MAX: u16 = 40;
 const PAYLOAD_BITS: usize = 128;
+/// The polynomial of the frame's CRC-8.
+const CRC_POLY: u8 = 0x1D;
 const FIXED_VALUE: u8 = 0x89;
 const CNT_MASK: u32 = 0x1FFFF;
 const HOP_MASK: u64 = 0x7FFF_FFFF_FFFF;
@@ -241,6 +260,16 @@ impl BmwDecoder {
             && fixed == FIXED_VALUE
     }
 
+    /// The first 7 bits of the frame's CRC, the last ones of the 128 (module doc).
+    fn crc_holds(hi: u64, lo: u64) -> bool {
+        let bits = u128::from(hi) << 64 | u128::from(lo);
+        // The 14 bytes from the 10th bit on.
+        let crc = (0..14).fold(0xFFu8, |crc, i| {
+            (0..8).fold(crc ^ (bits >> (111 - 8 * i)) as u8, |c, _| if c & 0x80 != 0 { c << 1 ^ CRC_POLY } else { c << 1 })
+        });
+        (lo & 0x7F) as u8 == crc >> 1
+    }
+
     /// `bmw_parse_fields`. Returns (serial, button xx, 17-bit counter, 47-bit hop).
     fn parse_fields(hi: u64, lo: u64) -> (u32, u8, u32, u64) {
         let btn_byte = ((hi >> 8) & 0xFF) as u8;
@@ -286,9 +315,8 @@ impl BmwDecoder {
             button: Some(btn),
             // 17-bit counter: low 16 bits here; the full value is preserved in `extra`.
             counter: Some((cnt & 0xFFFF) as u16),
-            // No CRC: sync + fixed 0x89 + button template validate the frame (always true for a
-            // frame the decoder reports; a loaded key is not gated, as in the C).
-            crc_valid: Self::fields_valid(hi),
+            // (The gate is always passed by a frame the decoder reports; a loaded key is not gated, as in the C.)
+            crc_valid: Self::fields_valid(hi) && Self::crc_holds(hi, lo),
             data: hi,
             data_count_bit: PAYLOAD_BITS,
             encoder_capable: true,
@@ -652,10 +680,19 @@ mod tests {
 
     const SERIAL: u32 = 0x1234_5678;
     const COUNTER: u32 = 0x1_A5C3; // 17 bits, exercises the split counter[0] bit
+    /// The code; its last 7 bits are the CRC's ([payload]).
     const HOP: u64 = 0x5A5A_1234_ABCD & HOP_MASK;
 
-    fn captured(btn: u8) -> DecodedSignal {
+    /// A frame as the remote sends it, with the CRC that belongs to its button.
+    fn payload(btn: u8) -> (u64, u64) {
         let (hi, lo) = BmwDecoder::rebuild_payload(SERIAL, btn, COUNTER, HOP);
+        let fits: Vec<u64> = (0..128).map(|crc| lo & !0x7F | crc).filter(|lo| BmwDecoder::crc_holds(hi, *lo)).collect();
+        assert_eq!(fits.len(), 1);
+        (hi, fits[0])
+    }
+
+    fn captured(btn: u8) -> DecodedSignal {
+        let (hi, lo) = payload(btn);
         DecodedSignal {
             serial: Some(SERIAL),
             button: Some(btn),
@@ -712,7 +749,7 @@ mod tests {
                 .expect("encode");
             let decodes = decode_all(&signal, false);
             assert_eq!(decodes.len(), REPEAT_DEFAULT, "one decode per upload copy");
-            let (want_hi, want_lo) = BmwDecoder::rebuild_payload(SERIAL, want, COUNTER, HOP);
+            let (want_hi, want_lo) = (payload(want).0, payload(BTN_UNLOCK).1);
             for d in &decodes {
                 assert_eq!(d.serial, Some(SERIAL));
                 assert_eq!(d.button, Some(want));
@@ -724,9 +761,51 @@ mod tests {
                     "counter + hop must survive unchanged"
                 );
                 assert_eq!(d.data_count_bit, PAYLOAD_BITS);
-                assert!(d.crc_valid && d.encoder_capable);
+                // (The C knows no CRC: it keeps that of the button that was recorded.)
+                assert_eq!((d.crc_valid, d.encoder_capable), (want == BTN_UNLOCK, true));
             }
         }
+    }
+
+    /// The CRC of real frames, one of each button, and what one wrong bit does to it: the frame is
+    /// dropped by the gate, as in the C, or fails.
+    #[test]
+    fn the_crc_is_checked() {
+        let check = |d: &DecodedSignal| crate::protocols::check_of("BMW", d);
+        for (hi, lo) in [
+            (0x599E_AED6_F3B0_1189, 0x4F45_53D1_EE23_B08Bu64),
+            (0x599E_AED6_F3B0_0989, 0x4F4F_ED23_55EE_9C0A),
+            (0x599E_AED6_F3B0_1989, 0x4F54_F3ED_048C_3E89),
+        ] {
+            let got = decode_all(&frame(hi, lo, PREAMBLE_BITS), false);
+            assert_eq!(got.iter().map(|d| (d.data, d.extra, check(d))).collect::<Vec<_>>(), [(hi, Some(lo), Some(true))]);
+            let mut noticed = [0; 2];
+            for i in 0..112 {
+                let bits = (u128::from(hi) << 64 | u128::from(lo)) ^ 1 << i;
+                let got = decode_all(&frame((bits >> 64) as u64, bits as u64, PREAMBLE_BITS), false);
+                assert!(got.iter().all(|d| check(d) == Some(false)), "bit {i}");
+                noticed[got.len()] += 1;
+            }
+            // (The gate drops the fixed byte's 8 and 6 or 7 of the button's: all but those that name another.)
+            assert!((14..=15).contains(&noticed[0]) && noticed[0] + noticed[1] == 112, "{noticed:?}");
+        }
+    }
+
+    /// Every frame of the recording, 173 of 44 presses, holds its CRC.
+    #[test]
+    fn imports_hold_their_crc() {
+        let path = std::path::Path::new("IMPORTS/bmw/more/bmw_working.sub");
+        if !path.is_file() {
+            assert!(!std::path::Path::new("IMPORTS/bmw").exists(), "{} is not in the library", path.display());
+            return;
+        }
+        let (frequency, wire) = crate::protocols::f_common::test_support::sub_pulses(path);
+        let got = ProtocolRegistry::new().process_signal_stream(&wire, frequency);
+        assert!(got.iter().all(|(name, d, _)| name == "BMW" && d.crc_valid));
+        let mut codes: Vec<Option<u64>> = got.iter().map(|(_, d, _)| d.extra).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!((got.len(), codes.len()), (173, 44));
     }
 
     /// Inverted capture polarity: the header hunt finds 0xA661 and un-inverts the payload.
@@ -805,7 +884,7 @@ mod tests {
         let wire = dec.encode(&captured(BTN_LOCK), KAT_BTN_LOCK).unwrap();
         let decoded = decode_all(&wire, false).remove(0);
         let text = assert_round_trip(&dec, &decoded);
-        let (hi, lo) = BmwDecoder::rebuild_payload(SERIAL, BTN_LOCK, COUNTER, HOP);
+        let (hi, lo) = payload(BTN_LOCK);
         assert_eq!(hi, 0x599E_1234_5678_1189, "sync | serial | button byte 0x11 (Lock) | 0x89");
         assert_eq!(decoded.extra, Some(lo));
         assert!(
@@ -813,7 +892,7 @@ mod tests {
                 "Protocol: BMW\nBit: 128\nKey: 59 9E 12 34 56 78 11 89\nSerial: 305419896\nBtn: 2\n\
                  Cnt: {COUNTER}\nValidationField: 137\nTE: 62\nKey_2: {}\nKey_3: {}\n",
                 hex8(lo),
-                hex8(HOP)
+                hex8(lo & HOP_MASK)
             )),
             "{text}"
         );
@@ -823,7 +902,9 @@ mod tests {
                        Preset: FuriHalSubGhzPresetOok650Async\nProtocol: BMW\nBit: 128\n\
                        Key: 59 9E 12 34 56 78 11 89\n");
         let d = dec.from_flipper_key(&arf).unwrap();
-        assert_eq!((d.serial, d.button, d.counter, d.extra, d.crc_valid), (Some(SERIAL), Some(BTN_LOCK), Some(0), Some(0), true));
+        assert_eq!((d.serial, d.button, d.counter, d.extra, d.crc_valid), (Some(SERIAL), Some(BTN_LOCK), Some(0), Some(0), false));
+        // (The CRC is in the half that is not there: not checked, which is not failed.)
+        assert_eq!((crate::protocols::check_of("BMW", &d), crate::protocols::check_of("BMW", &decoded)), (None, Some(true)));
         // A payload stored with the inverted sync is flipped back; a wrong bit count is refused.
         let mut inverted = arf.clone();
         inverted.key = !hi;

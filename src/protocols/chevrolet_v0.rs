@@ -3,8 +3,8 @@
 //!
 //! Ported from FoxFW `lib/subghz/protocols/chevrolet_v0.c` (itself a port of the KeeLoq-RX
 //! `arke_mazda_gm.py` classes `ChevroletV0` / `ChevroletV0Gm`); the protocol name is FoxFW's,
-//! "Chevrolet V0". The C has no checksum: the hop is encrypted and the gate is structural. Until
-//! v2.1.1 it had no encoder (`.encoder = NULL`); FoxFW v2.1.1 sends a saved frame back unchanged (its shared replay encoder, `enc_recon_manchester`); KAT does not build these frames, and a recorded capture can still be replayed.
+//! "Chevrolet V0". The C knows no checksum: the hop is encrypted and its gate is structural. The
+//! frame has one, a sum, which KAT checks (below). Until v2.1.1 the C had no encoder (`.encoder = NULL`); FoxFW v2.1.1 sends a saved frame back unchanged (its shared replay encoder, `enc_recon_manchester`); KAT does not build these frames, and a recorded capture can still be replayed.
 //!
 //! **Air format**: standard Flipper (IEEE 802.3) Manchester with `te_short` 120 µs, `te_long`
 //! 240 µs, tolerance `diff < 71`; every decoded bit is inverted. A 32-bit register locks on the
@@ -24,22 +24,39 @@
 //! reported and the decoder returns to reset. The C's optional `CHEVROLET_V0_GM_ACCEPT_ANY`
 //! (accept any button nibble for the wider GM family) is off in FoxFW and on in KAT (Deviations).
 //!
+//! **The frame and its sum (KAT).** As it is sent, every bit is the other way round and the frame
+//! begins three bits earlier than the C reads it. It is the frame Opel V1 reads (opel_v1.rs), and it
+//! ends in one byte more:
+//! ```text
+//! 101 00010      A2: the last 3 bits of the preamble and the frame's first 5
+//! serial         24 bits
+//! block          64 bits, enciphered
+//! sum             8 bits: the sum of the 12 bytes before it, A2 with them, mod 256
+//! ```
+//! The C's 96 bits end 3 bits before the sum does: its "seed" holds the top 5 bits of it. KAT reads
+//! the 3 bits behind them too. In the recordings of seven cars the sum holds in all 492 frames that
+//! came in whole, 292 of them different, and in none does it fail. (Up to kat-core 1.6.0 this text
+//! said that these 8 bits were no sum of the frame. They had been compared with the C's 93 bits
+//! before them, whose bytes begin elsewhere. KAT-GUI's checksum finder found it.)
+//!
 //! **KAT fields**: `data` = `gdata` (64 bits), `data_count_bit` = 96, `serial` = 24 bits,
-//! `button` = the nibble, `extra` = the 32-bit seed, `counter` None, `crc_valid`
-//! false, `encoder_capable` false.
+//! `button` = the nibble, `extra` = the 32-bit seed, `counter` None, `encoder_capable` false.
+//! `crc_valid` = the sum came and holds. Where it is wrong, as far as it came, `extra` has bit
+//! [SUM_FAILED] above the seed. A frame that broke off before the end of the sum with nothing wrong in
+//! it is not checked (`info::PARTIAL_CHECK`), nor is a key file, which has the sum's first 5 bits only.
 //!
 //! **Key file** (`serialize` / `deserialize`): `Protocol: Chevrolet V0`, `Bit: 96`, `Key` = `gdata`,
 //! then `Serial`, `Btn`, `HopHi` (the hop's 4 high bits), `HopLo` (its low 32), `Seed`; loading
 //! needs `Bit: 96` and reads `Seed` when present.
 //!
-//! **Deviations**: three. First, KAT has the C's own `CHEVROLET_V0_GM_ACCEPT_ANY` on, which the C's comment
+//! **Deviations**: three, beside the sum. First, KAT has the C's own `CHEVROLET_V0_GM_ACCEPT_ANY` on, which the C's comment
 //! describes as generalizing "to the whole GM 434 MHz remote family (Buick/Cadillac/GMC/newer
 //! Chevrolet), whose fobs carry a per-remote type/toggle nibble instead of Open/Close": any
 //! nibble is taken. The nibble is not a button. The frame is the one Opel V1 reads as `00010`, a
 //! 24-bit serial and a 64-bit block (opel_v1.rs); this decoder sees it from its third bit on and
 //! inverted, so its `Serial` is `010` and that serial's first 21 bits, complemented, its `Button`
 //! the serial's last three bits and the block's first, complemented, and its `Hop` and `Seed` the
-//! rest of the block and the 5 bits behind the frame. Three bits of the nibble are the fob's (with
+//! rest of the block and the sum's first 5 bits. Three bits of the nibble are the fob's (with
 //! the gate, one fob in eight is read), the fourth changes from frame to frame, and in the Trail
 //! Blazer capture it is A or B whichever of five buttons is pressed. (The block does not open
 //! with Opel V1's XTEA key: none of the 285 different frames of the six captures below has its
@@ -50,12 +67,11 @@
 //! pulses 30 to 40 µs too long and its pauses as much too short: a long pause is then as long as
 //! a short carrier pulse, and the C's fixed windows (`diff < 71` around 120 and 240 µs) lose the
 //! frame. The second reading takes the burst's skew out, then wants what the C wants (the 32-bit
-//! preamble word, 96 bits) and one thing more: the burst ending 3 bits behind the 96. (A burst is
-//! the preamble and 101 bits: Opel V1's 93 and 8 more that change with every frame and are no
-//! CRC-8, sum or XOR of it. The C reads 96 from the third on.) Without a checksum that length is
-//! what catches a bit lost or gained inside the frame: the first version, without it, read one
-//! frame in 30 of the 2020 Acadia capture with another serial. A burst the C's reading takes is
-//! not read twice.
+//! preamble word, 96 bits) and two things more: the burst ending 3 bits behind the 96, and the sum.
+//! (The first version had neither, and read one frame in 30 of the 2020 Acadia capture with another
+//! serial: a bit was lost or gained inside.) A burst from which the C's reading takes a frame whose sum
+//! holds is not read twice; where it does not hold, or the frame broke off, the second reading's
+//! frame counts, if there is one.
 //!
 //! Third, a frame whose 96 bits all but alternate (fewer than 16 of its 95 pairs of neighbouring
 //! bits alike) is not reported: it is the preamble of another remote. The preamble word is itself
@@ -69,7 +85,7 @@
 //!
 //! **Evidence**: `IMPORTS/gm/2022_chevy_trail_blazer_l2_u2_rs_p_t.sub` (433.92 MHz OOK270; 21
 //! frames with the constant serial 0xB809C5, nibble 0xA or 0xB; matched frame for frame with the
-//! host build of FoxFW's C). With the switch on, five more captures decode, each with one serial
+//! host build of FoxFW's C, which has one of them wrong, as its sum tells). With the switch on, five more captures decode, each with one serial
 //! and a nibble whose last bit alone changes: a 2018 Malibu (36 frames, serial A8936E, nibble
 //! 8/9), a 2024 Buick Encore (34, AA67D0, 4/5), a 2024 Buick Envista (38, B6EC9C, C/D), the
 //! 2016 Holden Barina (358, B61B30, C/D) and a 2020 GMC Acadia (one frame, BBC6E9). The second
@@ -78,7 +94,7 @@
 //! broken up beyond it). No other file in IMPORTS changes.
 
 use super::burst::{self, BurstReader};
-use super::common::{ManchesterEvent, ManchesterState};
+use super::common::{manchester_advance, ManchesterEvent, ManchesterState};
 use super::info::prelude::*;
 use super::{DecodedSignal, FlipperKey, ProtocolDecoder, ProtocolTiming};
 use crate::radio::demodulator::LevelDuration;
@@ -107,8 +123,12 @@ const PREAMBLE_WORD: u32 = 0xAAAA_AAAB;
 const PREAMBLE_MIN: u16 = 32;
 /// The C's `CHEVROLET_V0_GM_ACCEPT_ANY`: on in KAT (see the module doc's Deviations).
 const ACCEPT_ANY: bool = true;
-/// Bits of a burst behind the 96 the C reads (KAT's second reading wants the burst to end there).
+/// Bits of a burst behind the 96 the C reads: the last three of the sum.
 const TAIL_BITS: usize = 3;
+/// So many pulses a frame that broke off waits for the end of its burst.
+const MOST_BEHIND: usize = 8;
+/// The bit of `extra` that says that the sum is wrong, as far as it came: the one above the seed.
+pub(super) const SUM_FAILED: u32 = 32;
 
 fn button_name(_name: &str, code: u8) -> Option<&'static str> {
     match code {
@@ -137,6 +157,50 @@ pub struct ChevroletV0Decoder {
     burst: BurstReader,
     /// The C's reading gave a frame in the burst that is running.
     reported: bool,
+    /// A frame of the C's reading whose last three bits are still to come.
+    open: Option<Open>,
+}
+
+/// A frame as the C reads it, and what came behind it so far.
+struct Open {
+    gdata: u64,
+    seed: u32,
+    manchester: ManchesterState,
+    tail: Tail,
+    /// Nothing more of it comes; so many pulses ago.
+    over: Option<usize>,
+}
+
+/// The bits behind the C's 96: the last three of the sum, as many as came.
+#[derive(Clone, Copy, Default)]
+struct Tail {
+    value: u8,
+    bits: usize,
+}
+
+impl Open {
+    /// One pulse more. True: the frame is over, with the three bits or without.
+    fn feed(&mut self, level: bool, duration: u32) -> bool {
+        if let Some(ago) = &mut self.over {
+            *ago += 1;
+            return true;
+        }
+        // (A bit is known when its first half is over: the pause behind the frame completes none.)
+        let (next, mbit) = manchester_advance(self.manchester, event(level, duration));
+        self.manchester = next;
+        if let Some(mbit) = mbit {
+            self.tail = Tail { value: self.tail.value << 1 | u8::from(!mbit), bits: self.tail.bits + 1 };
+        }
+        // (Mid1 without a bit is the state after an error, and after a pause.)
+        if self.tail.bits == TAIL_BITS || mbit.is_none() && next == ManchesterState::Mid1 {
+            self.over = Some(0);
+        }
+        self.over.is_some()
+    }
+
+    fn signal(&self) -> DecodedSignal {
+        signal(self.gdata, self.seed, self.tail)
+    }
 }
 
 /// `chevrolet_v0_event`: `level ? ShortLow : ShortHigh` (and the long forms).
@@ -159,16 +223,27 @@ fn button_of(gdata: u64) -> u8 {
     ((gdata >> 36) & 0x0F) as u8
 }
 
-fn signal(gdata: u64, seed: u32) -> DecodedSignal {
+/// The sum over a frame, its bits the other way round as the C has all of them: 5 bits of the seed
+/// and the 3 behind it.
+fn sum_of(gdata: u64, seed: u32) -> u8 {
+    // As it was sent, from the preamble's last three bits to the block's last.
+    let sent = !((u128::from(PREAMBLE_WORD & 0x1F) << 91) | (u128::from(gdata) << 27) | u128::from(seed >> 5));
+    !(0..12).fold(0u8, |sum, i| sum.wrapping_add((sent >> (8 * i)) as u8))
+}
+
+/// `tail`: what came behind the C's 96 bits.
+fn signal(gdata: u64, seed: u32, tail: Tail) -> DecodedSignal {
+    // The seed has the sum's first five bits, and what came of the others follows them.
+    let fits = ((seed & 0x1F) as u8) << tail.bits | tail.value == sum_of(gdata, seed) >> (TAIL_BITS - tail.bits);
     DecodedSignal {
         serial: Some(serial_of(gdata)),
         button: Some(button_of(gdata)),
         counter: None,
-        crc_valid: false,
+        crc_valid: fits && tail.bits == TAIL_BITS,
         data: gdata,
         data_count_bit: usize::from(DATA_BITS),
         encoder_capable: false,
-        extra: Some(u64::from(seed)),
+        extra: Some(u64::from(!fits) << SUM_FAILED | u64::from(seed)),
         protocol_display_name: None,
     }
 }
@@ -184,11 +259,12 @@ impl ChevroletV0Decoder {
             decode_data: 0,
             burst: BurstReader::skewed(TE_SHORT, 2, 2048),
             reported: false,
+            open: None,
         }
     }
 
-    /// The C's `subghz_protocol_decoder_chevrolet_v0_feed`.
-    fn feed_c(&mut self, level: bool, duration: u32) -> Option<DecodedSignal> {
+    /// The C's `subghz_protocol_decoder_chevrolet_v0_feed`: `gdata` and the seed.
+    fn feed_c(&mut self, level: bool, duration: u32) -> Option<(u64, u32)> {
         let ev = event(level, duration);
         if self.step == Step::Reset {
             if ev == ManchesterEvent::Reset {
@@ -245,17 +321,20 @@ impl ChevroletV0Decoder {
     }
 }
 
+/// The frame of the C's reading, or, where its sum does not hold, the one that the whole burst has.
+fn better(frame: DecodedSignal, burst: Option<Vec<bool>>) -> Option<DecodedSignal> {
+    let whole = burst.filter(|_| !frame.crc_valid).and_then(|halves| read_burst(&halves));
+    whole.or(Some(frame))
+}
+
 /// The C's gate on a frame: not degenerate and, without the GM switch, the nibble A or B. KAT's
 /// own: not a preamble either (Deviations).
-fn gated(gdata: u64, seed: u32) -> Option<DecodedSignal> {
+fn gated(gdata: u64, seed: u32) -> Option<(u64, u32)> {
     let btn = button_of(gdata);
     if gdata == 0 || gdata == u64::MAX || !(ACCEPT_ANY || btn == 0xA || btn == 0xB) {
         return None;
     }
-    if alternates(gdata, seed) {
-        return None;
-    }
-    Some(signal(gdata, seed))
+    (!alternates(gdata, seed)).then_some((gdata, seed))
 }
 
 /// Fewer of the 95 pairs of neighbouring bits alike than this: the bits all but alternate.
@@ -271,7 +350,7 @@ fn alternates(gdata: u64, seed: u32) -> bool {
 }
 
 /// KAT's second reading: a whole burst with its skew taken out. The preamble word, the C's 96
-/// bits and 3 more, and the burst ends (at most two half bits behind them).
+/// bits and 3 more, and the burst ends (at most two half bits behind them). And the sum holds.
 fn read_burst(halves: &[bool]) -> Option<DecodedSignal> {
     let word = burst::pattern(u64::from(PREAMBLE_WORD), 32);
     let frame_bits = usize::from(DATA_BITS) + TAIL_BITS;
@@ -287,7 +366,9 @@ fn read_burst(halves: &[bool]) -> Option<DecodedSignal> {
                 continue;
             }
             if let Some(frame) = burst::take(&bits, at, frame_bits) {
-                return gated(burst::number(&frame[..64]), burst::number(&frame[64..96]) as u32);
+                let (gdata, seed) = gated(burst::number(&frame[..64]), burst::number(&frame[64..96]) as u32)?;
+                let tail = Tail { value: burst::number(&frame[96..]) as u8, bits: TAIL_BITS };
+                return Some(signal(gdata, seed, tail)).filter(|d| d.crc_valid);
             }
         }
     }
@@ -327,20 +408,39 @@ impl ProtocolDecoder for ChevroletV0Decoder {
         self.decode_data = 0;
         self.burst.reset();
         self.reported = false;
+        self.open = None;
     }
 
     fn feed(&mut self, level: bool, duration: u32) -> Option<DecodedSignal> {
         let ended = self.burst.feed(level, duration);
-        if let Some(frame) = self.feed_c(level, duration) {
-            self.reported = true;
-            return Some(frame);
+        if let Some(open) = &mut self.open {
+            if !open.feed(level, duration) {
+                return None;
+            }
+            // One whose sum does not hold, or did not come, waits a little for the end of its burst: read whole it
+            // can be right.
+            let frame = open.signal();
+            if !frame.crc_valid && ended.is_none() && open.over.is_some_and(|ago| ago < MOST_BEHIND) {
+                return None;
+            }
+            self.open = None;
+            self.reported = ended.is_none();
+            return better(frame, ended);
+        }
+        if let Some((gdata, seed)) = self.feed_c(level, duration) {
+            self.open = Some(Open { gdata, seed, manchester: self.manchester, tail: Tail::default(), over: None });
+            return None;
         }
         self.burst_ended(&ended?)
     }
 
     fn flush(&mut self) -> Option<DecodedSignal> {
-        let halves = self.burst.flush()?;
-        self.burst_ended(&halves)
+        let halves = self.burst.flush();
+        if let Some(open) = self.open.take() {
+            self.reported = false;
+            return better(open.signal(), halves);
+        }
+        self.burst_ended(&halves?)
     }
 
     fn supports_encoding(&self) -> bool {
@@ -352,12 +452,18 @@ impl ProtocolDecoder for ChevroletV0Decoder {
     }
 
     /// `subghz_protocol_decoder_chevrolet_v0_deserialize`: `Bit: 96`; the fields come from `Key`,
-    /// `Seed` is read when present (else 0).
+    /// `Seed` is read when present (else 0). It ends with the C's 96 bits, and is checked as far as that
+    /// goes: with the seed.
     fn from_flipper_key(&self, key: &FlipperKey) -> Option<DecodedSignal> {
         if key.bits != usize::from(DATA_BITS) {
             return None;
         }
-        Some(signal(key.key, key.u32_field("Seed").unwrap_or(0)))
+        let seed = key.u32_field("Seed");
+        let mut d = signal(key.key, seed.unwrap_or(0), Tail::default());
+        if seed.is_none() {
+            d.extra = Some(0);
+        }
+        Some(d)
     }
 
     /// `subghz_protocol_decoder_chevrolet_v0_serialize`.
@@ -392,6 +498,12 @@ pub(super) mod testing {
     /// decoded value): a decoded `1` is a LOW-then-HIGH pair.
     pub fn frame(pre: usize, gdata: u64, seed: u32) -> Vec<LevelDuration> {
         burst(pre, gdata, seed, &[])
+    }
+
+    /// The seed with the first five bits of the frame's sum in it, and the three bits behind it.
+    pub fn summed(gdata: u64, seed: u32) -> (u32, [bool; 3]) {
+        let sum = sum_of(gdata, seed);
+        (seed & !0x1F | u32::from(sum >> 3), [2, 1, 0].map(|i| sum >> i & 1 == 1))
     }
 
     /// The same with `tail` bits behind the payload (a remote sends three).
@@ -433,7 +545,47 @@ mod tests {
         let d = &got[0];
         assert_eq!((d.serial, d.button, d.counter), (Some(0xB8_09C5), Some(0xB), None));
         assert_eq!((d.data, d.data_count_bit, d.extra), (GDATA, 96, Some(u64::from(SEED))));
+        // (It ends with the C's 96 bits: there is no sum to check.)
         assert!(!d.encoder_capable && !d.crc_valid);
+        assert_eq!(crate::protocols::check_of(NAME, d), None);
+    }
+
+    /// The sum of a frame, whichever way its last bit ends: LOW, it runs into the pause.
+    #[test]
+    fn the_sum_is_checked() {
+        let check = |d: &DecodedSignal| crate::protocols::check_of(NAME, d);
+        let read = |bits: usize, gdata: u64, seed: u32, tail: &[bool]| {
+            // As it is received: neighbours of one level are one pulse.
+            let wire = burst::merged(testing::burst(40, gdata, seed, tail));
+            let got = feed_resetting(&mut ChevroletV0Decoder::new(), &wire);
+            assert_eq!(got.len(), 1, "{bits} bits: {got:?}");
+            got[0].clone()
+        };
+        let mut ends = [0, 0];
+        for k in 0..64u64 {
+            let gdata = GDATA ^ k.wrapping_mul(0x9E37_79B9_7F4A) >> 4;
+            let (seed, tail) = testing::summed(gdata, SEED ^ (k as u32) << 7);
+            ends[usize::from(tail[2])] += 1;
+            let d = read(99, gdata, seed, &tail);
+            assert_eq!((check(&d), d.crc_valid, d.data, d.extra), (Some(true), true, gdata, Some(u64::from(seed))));
+            // Cut off before its last bit it has none, and is a frame all the same.
+            for n in 0..3 {
+                let d = read(96 + n, gdata, seed, &tail[..n]);
+                assert_eq!((check(&d), d.crc_valid, d.data, d.extra), (None, false, gdata, Some(u64::from(seed))));
+            }
+        }
+        assert!(ends[0] > 9 && ends[1] > 9, "{ends:?}");
+        // A real frame, and what one wrong bit does to it.
+        let (seed, tail) = testing::summed(GDATA, SEED);
+        assert_eq!(seed, SEED);
+        let bits = u128::from(GDATA) << 35 | u128::from(SEED) << 3 | u128::from(burst::number(&tail) as u8);
+        for i in 0..99 {
+            let bad = bits ^ 1 << i;
+            let (gdata, seed, tail) = ((bad >> 35) as u64, (bad >> 3) as u32, (bad & 7) as u8);
+            let d = read(99, gdata, seed, &[tail >> 2 & 1 == 1, tail >> 1 & 1 == 1, tail & 1 == 1]);
+            assert_eq!((check(&d), d.data), (Some(false), gdata), "bit {i}");
+            assert_eq!(d.extra, Some(1 << SUM_FAILED | u64::from(seed)));
+        }
     }
 
     #[test]
@@ -458,7 +610,7 @@ mod tests {
     #[test]
     fn key_file_round_trip() {
         let dec = ChevroletV0Decoder::new();
-        let d = signal(GDATA, SEED);
+        let d = signal(GDATA, SEED, Tail::default());
         let text = super::super::flipper_key::testing::assert_round_trip(&dec, &d);
         assert!(
             text.contains("Protocol: Chevrolet V0\nBit: 96\nKey: B8 09 C5 B4 77 9E 46 A9\n"),
@@ -468,6 +620,16 @@ mod tests {
             text.contains("Serial: 12061125\nBtn: 11\nHopHi: 4\nHopLo: 2006861481\nSeed: 980305051\n"),
             "{text}"
         );
+        // The file has the sum's first five bits: they tell a wrong frame, and are too few to say that one is right.
+        let load = |text: &str| dec.from_flipper_key(&super::super::flipper_key::testing::key(text)).unwrap();
+        let check = |d: &DecodedSignal| crate::protocols::check_of(NAME, d);
+        assert_eq!(check(&load(&text)), None);
+        let bad = load(&text.replace("Seed: 980305051", "Seed: 980305035"));
+        assert_eq!((check(&bad), bad.data, bad.extra.map(|e| e as u32)), (Some(false), GDATA, Some(980_305_035)));
+        super::super::flipper_key::testing::assert_round_trip(&dec, &bad);
+        // Without the seed there is nothing to tell.
+        let short = load(&text.replace("Seed: 980305051\n", ""));
+        assert_eq!((check(&short), short.extra), (None, Some(0)));
     }
 
     /// KAT's second reading: a burst whose carrier pulses are 55 µs too long and whose pauses are
@@ -485,7 +647,8 @@ mod tests {
                 })
                 .collect()
         };
-        let clean = testing::burst(42, GDATA, SEED, &[true, false, true]);
+        let (_, sum) = testing::summed(GDATA, SEED);
+        let clean = testing::burst(42, GDATA, SEED, &sum);
         let wire = skewed(&clean);
         let mut c_only = ChevroletV0Decoder::new();
         assert!(wire.iter().all(|p| c_only.feed_c(p.level, p.duration_us).is_none()), "the C's reading loses it");
@@ -493,29 +656,59 @@ mod tests {
             let got = feed(&mut ChevroletV0Decoder::new(), &wire);
             assert_eq!(got.len(), 1, "{got:?}");
             assert_eq!((got[0].data, got[0].extra, got[0].serial), (GDATA, Some(u64::from(SEED)), Some(0xB8_09C5)));
+            assert!(got[0].crc_valid);
             // a clean burst is read once, by the C's reading
             assert_eq!(feed(&mut ChevroletV0Decoder::new(), &clean).len(), 1);
         }
-        // the burst must end 3 bits behind the 96: 2 or 4 bits there are another length
-        for tail in [&[true, false][..], &[true, false, true, true][..], &[][..]] {
+        // the burst must end 3 bits behind the 96: 2 or 4 bits there are another length, and a sum that
+        // is wrong is another frame
+        for tail in [&sum[..2], &[sum[0], sum[1], sum[2], true][..], &[][..], &[sum[0], sum[1], !sum[2]][..]] {
             let wire = skewed(&testing::burst(42, GDATA, SEED, tail));
             assert!(feed_all(&mut ChevroletV0Decoder::new(), &wire).is_empty(), "{} tail bits", tail.len());
         }
         // the preamble word is wanted whole, and a degenerate frame is dropped as in the C
-        let mut wire = skewed(&testing::burst(42, GDATA, SEED, &[true, false, true]));
+        let mut wire = skewed(&clean);
         wire.drain(..14);
         assert!(feed_all(&mut ChevroletV0Decoder::new(), &wire).is_empty());
-        let wire = skewed(&testing::burst(42, u64::MAX, SEED, &[true, false, true]));
+        let (seed, tail) = testing::summed(u64::MAX, SEED);
+        let wire = skewed(&testing::burst(42, u64::MAX, seed, &tail));
         assert!(feed_all(&mut ChevroletV0Decoder::new(), &wire).is_empty());
         // two skewed bursts, two frames; the end of the input counts as the end of a burst
-        let mut two = skewed(&testing::burst(42, GDATA, SEED, &[false, false, true]));
-        let mut second = skewed(&testing::burst(42, GDATA ^ 0xFF, SEED, &[true, true, false]));
+        let mut two = skewed(&clean);
+        let (seed, tail) = testing::summed(GDATA ^ 0xFF, SEED);
+        let mut second = skewed(&testing::burst(42, GDATA ^ 0xFF, seed, &tail));
         second.pop();
         two.extend(second);
         let mut dec = ChevroletV0Decoder::new();
         let mut got = feed_all(&mut dec, &two);
         got.extend(dec.flush());
         assert_eq!(got.iter().map(|d| d.data).collect::<Vec<_>>(), [GDATA, GDATA ^ 0xFF]);
+    }
+
+    /// The sum on every recording of the library: of 514 frames it holds in 510. Three are wrong, and
+    /// stand between copies of their code that are right; one broke off in the sum.
+    #[test]
+    fn imports_hold_their_sum() {
+        let mut n = [0; 3];
+        for file in [
+            "2015_buick_lacross_t2_rs2_p2_l2_u2", "2016_holden_barina_au", "2018_chevy_malibu_l2_u2_rs2_t2_p2",
+            "2020_gmc_acadia_l2_u2_rs2_t2_p2", "2022_chevy_trail_blazer_l2_u2_rs_p_t", "2024_buick_encore_ul2_t2_l2_rs2_p2",
+            "2024_buick_envista_ul2_l2_t2_rs2_p2",
+        ] {
+            let path = format!("IMPORTS/gm/{file}.sub");
+            if !std::path::Path::new(&path).is_file() {
+                assert!(!std::path::Path::new("IMPORTS/gm").exists(), "{path} is not in the library");
+                return;
+            }
+            // (As KAT reads it: five frames of another remote in the Barina's are taken for Opel V1.)
+            let (frequency, wire) = sub_pulses(std::path::Path::new(&path));
+            for (name, d, _) in crate::protocols::ProtocolRegistry::new().process_signal_stream(&wire, frequency) {
+                if name == NAME {
+                    n[match crate::protocols::check_of(NAME, &d) { Some(true) => 0, Some(false) => 1, None => 2 }] += 1;
+                }
+            }
+        }
+        assert_eq!(n, [510, 3, 1]);
     }
 
     /// The wider GM family (the C's switch): a 2018 Malibu, a 2024 Encore and a 2024 Envista. Each
@@ -557,7 +750,8 @@ mod tests {
         for (gdata, seed) in [(0x5555_5555_6AAB_5555, 0x5555_5555), (0x5555_555A_AAAA_D555, 0x555A_AAAA)] {
             assert!(alternates(gdata, seed), "{gdata:016X}");
             assert!(gated(gdata, seed).is_none());
-            let wire = testing::burst(42, gdata, seed, &[true, false, true]);
+            let (seed, tail) = testing::summed(gdata, seed);
+            let wire = testing::burst(42, gdata, seed, &tail);
             assert!(feed_all(&mut ChevroletV0Decoder::new(), &wire).is_empty());
         }
         assert!(!alternates(GDATA, SEED));
@@ -578,7 +772,7 @@ mod tests {
                 return;
             }
             for d in feed_resetting(&mut ChevroletV0Decoder::new(), &sub_pulses(path).1) {
-                let bits = (u128::from(d.data) << 32) | u128::from(d.extra.unwrap());
+                let bits = (u128::from(d.data) << 32) | u128::from(d.extra.unwrap() as u32);
                 fewest = fewest.min((!(bits ^ (bits >> 1)) & ((1 << 95) - 1)).count_ones());
                 frames += 1;
             }
@@ -605,23 +799,27 @@ mod tests {
         let (_, wire) = sub_pulses(path);
         // the C's reading alone, as the reference ran it
         let mut c = ChevroletV0Decoder::new();
-        let got: Vec<DecodedSignal> = wire.iter().filter_map(|p| c.feed_c(p.level, p.duration_us)).collect();
+        let got: Vec<(u64, u32)> = wire.iter().filter_map(|p| c.feed_c(p.level, p.duration_us)).collect();
         assert_eq!(got.len(), 21);
-        assert!(got.iter().all(|d| d.serial == Some(12_061_125) && matches!(d.button, Some(0xA | 0xB))));
-        // with KAT's second reading, one burst more of the same fob
+        assert!(got.iter().all(|(gdata, _)| serial_of(*gdata) == 12_061_125 && matches!(button_of(*gdata), 0xA | 0xB)));
+        // with KAT's second reading, one burst more of the same fob, and the sum of each
         let all = feed_resetting(&mut ChevroletV0Decoder::new(), &wire);
         assert_eq!(all.len(), 22);
-        assert!(all.iter().all(|d| d.serial == Some(12_061_125)));
-        assert!(got.iter().all(|d| all.contains(d)));
-        let first: Vec<(u64, u64)> = got.iter().take(3).map(|d| (d.data, d.extra.unwrap())).collect();
+        assert!(all.iter().all(|d| d.serial == Some(12_061_125) && d.crc_valid));
+        // one of the C's frames is wrong, which its sum tells: the second reading has that burst as the copy
+        // that follows it has the code
+        let frames: Vec<(u64, u32)> = all.iter().map(|d| (d.data, d.extra.unwrap() as u32)).collect();
+        let wrong: Vec<&(u64, u32)> = got.iter().filter(|frame| !frames.contains(frame)).collect();
+        assert_eq!(wrong, [&(0xB809_C5B1_CEFD_6567, 0xD28C_5276)]);
+        assert_eq!(frames.iter().filter(|frame| **frame == (0xB809_C5B1_CEFD_6559, 0xF4A3_149D)).count(), 2);
         assert_eq!(
-            first,
+            got[..3],
             [
                 (0xB809_C5B4_779E_46A9, 980_305_051),
                 (0xB809_C5B3_5FD2_0392, 3_581_925_308),
                 (0xB809_C5A2_93A9_A01E, 114_341_953),
             ]
         );
-        assert_eq!(got[0].data & 0xF_FFFF_FFFF, (4 << 32) | 2_006_861_481);
+        assert_eq!(got[0].0 & 0xF_FFFF_FFFF, (4 << 32) | 2_006_861_481);
     }
 }

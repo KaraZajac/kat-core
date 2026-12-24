@@ -12,7 +12,7 @@
 //! **CAS3** remote, and its rolling code is **HITAG2**, proven against the CAS3's own firmware
 //! ([`super::hitag2::bmw_cas3_authenticator`]) — not AES. (FoxFW's `bmw_v3.c` mislabels it "RC=AES";
 //! that is wrong for CAS3.) This CAS4 AES MAC belongs to the later F-series. The 433.92 MHz 128-bit
-//! "BMW" frame KAT reads as [`super::bmw`] (the `0x599E` format, a 47-bit encrypted hop) is the
+//! "BMW" frame KAT reads as [`super::bmw`] (the `0x599E` format: a 40-bit code and a CRC-8) is the
 //! likely F-series candidate, but the map from any on-air frame to the telegram bytes `t[..]` the
 //! module checks is **not yet confirmed** — it needs recordings of a dumped car's own keys, the same
 //! gap as Audi BCM2.

@@ -3067,13 +3067,16 @@ mod tests {
                     continue;
                 };
                 *supported.entry(name.clone()).or_default() += 1;
-                if back != d {
+                // (Chevrolet V0's key file ends within the frame's sum: it is not checked, and the same else.)
+                let unchecked = name == "Chevrolet V0" && d.crc_valid && info::check_of(&name, &back).is_none();
+                let saved = DecodedSignal { crc_valid: d.crc_valid && !unchecked, ..d.clone() };
+                if back != saved {
                     failures.push(format!("{rel}: {name}: round trip\n  decoded {d:?}\n  reloaded {back:?}\n{text}"));
                     continue;
                 }
                 // The registry resolves the written Protocol name back to the same decode.
                 let reloaded = reg.decode_key(&FlipperKey::parse(&text).unwrap());
-                if reloaded.as_ref().map(|(n, x)| (n.as_str(), x)) != Some((name.as_str(), &d)) {
+                if reloaded.as_ref().map(|(n, x)| (n.as_str(), x)) != Some((name.as_str(), &saved)) {
                     failures.push(format!("{rel}: {name}: decode_key gave {reloaded:?}\n{text}"));
                     continue;
                 }

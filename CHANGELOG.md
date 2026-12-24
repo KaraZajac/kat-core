@@ -3,6 +3,26 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.7.0] - 2026-12-23
+
+### Added
+
+- **Chevrolet V0: the frame's sum is checked.** The references know no checksum in this frame. As it is sent, every bit the
+  other way round and three bits earlier than they read it, its last byte is the sum of the 12 bytes before it. In the
+  recordings of seven cars it holds in every frame that came in whole, 492 of them. The decoder reads the three bits
+  behind the reference's 96 for it and reports the frame then. Bit 32 of `extra`, above the seed, marks a frame whose sum
+  is wrong. A key file ends within the sum and is not checked, unless what it has of it is wrong.
+- **BMW: the frame's CRC is checked.** What was the end of a 47-bit hop is a CRC-8 (polynomial 0x1D, start 0xFF) of the 14
+  bytes before it: 173 of 173 frames, 44 presses of all three buttons, of the one key there is a recording of. Up to now
+  `crc_valid` was the gate alone. Frames of a file with only their first half are not checked. The encoder is unchanged:
+  it sends the reference's 128 bits, without the CRC's last one.
+
+### Fixed
+
+- Chevrolet V0: where the sum does not hold, or the frame broke off, the burst is read once more as a whole. Two frames
+  that the reference reads wrong are read right, one of them as the copy behind it has the code. Of the library's 514
+  frames 510 hold their sum, 3 are shown to be damaged, and one broke off.
+
 ## [1.6.0] - 2026-12-23
 
 ### Added

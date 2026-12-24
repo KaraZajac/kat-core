@@ -346,7 +346,7 @@ pub(super) const NO_CHECKSUM: &[&str] = &[
     // rtl_433 ports whose C has no integrity check.
     "Alps-FWB1U545", "Audiovox-PROOE3B", "CodeAlarm-FRDPC2002", "Opel-Mokka", "Cardin-S466",
     // FoxFW's structural-gate car remotes.
-    "VAG Polo", "Chevrolet V0",
+    "VAG Polo",
     // KAT's own decoders whose frames carry no check (structural gates decide emission).
     "Kia Denso", "GM RFA", "Isuzu Rolling", "Isuzu Static", "PSA 2-Button", "VW-1", "HT680",
 ];
@@ -387,6 +387,11 @@ const PARTIAL_CHECK: &[(&str, Checked)] = &[
     // BMW/Mini V3: `extra` is a check byte that came and is wrong. A frame cut short before it, and a
     // key file, have none.
     ("BMW/Mini V3", |_, _, extra| extra.is_some()),
+    // Chevrolet V0: the flag in `extra` says that the frame's sum is wrong, as far as it came. It is not
+    // whole in a frame that broke off, nor in a key file.
+    ("Chevrolet V0", |_, _, extra| extra.is_some_and(|e| (e >> super::chevrolet_v0::SUM_FAILED) & 1 == 1)),
+    // BMW: a key file of Flipper-ARF has the first half of the frame only.
+    ("BMW", |_, _, extra| extra.is_some_and(|e| e != 0)),
 ];
 
 /// Whether `name`'s protocol has a checksum (or another check) KAT verifies, so that a frame
