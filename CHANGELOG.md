@@ -3,6 +3,15 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [1.8.0] - 2026-12-24
+
+### Added
+
+- **The PSA (Peugeot / Citroën) TEA decrypt is public**, so a program can decrypt a remote's presses once its key is
+  found: `psa_tea_decrypt_with_serial` (O(1) once the serial is known, from a brute force), `psa_with_recovered_fields`
+  and `PsaFields` are re-exported at `protocols::`. No decoder or encoder changed. KAT-GUI uses it to show PSA presses'
+  button and counter, searching a remote's key once and decrypting the rest.
+
 ## [1.7.0] - 2026-12-23
 
 ### Added

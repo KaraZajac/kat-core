@@ -5,7 +5,7 @@ members = ["radio", "radio/vendor/libhackrf", "radio/vendor/rtl-sdr-rs"]
 
 [package]
 name = "kat-core"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 rust-version = "1.95"
 description = "The signal core of KAT, the Keyfob Analysis Toolkit: protocol decoders and encoders, receive pipeline, file formats and signal analysis"

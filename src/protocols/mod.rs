@@ -328,6 +328,7 @@ pub use psa::{
     recover_key as psa_recover_key, search_label as psa_search_label, AutoKeySearch as PsaAutoKeySearch,
     BruteForceControl as PsaBruteForceControl, BruteForceHit as PsaBruteForceHit,
     BruteForceOutcome as PsaBruteForceOutcome, BRUTE_FORCE_TOTAL as PSA_BRUTE_FORCE_TOTAL,
+    tea_decrypt_with_serial as psa_tea_decrypt_with_serial, with_recovered_fields as psa_with_recovered_fields, PsaFields,
     SEARCH_LABEL_ALL as PSA_SEARCH_LABEL_ALL, UNCHECKED_NAME as PSA_UNCHECKED_NAME,
 };
 
