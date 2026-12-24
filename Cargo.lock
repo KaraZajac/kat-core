@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "kat-core"
-version = "1.8.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "kat-radio"
-version = "1.8.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",

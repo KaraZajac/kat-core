@@ -3,6 +3,14 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [2.0.0] - 2026-12-24
+
+One number for all of KAT: this library, [KAT](https://github.com/KaraZajac/KAT/releases/tag/v2.0.0),
+[KAT-GUI](https://github.com/KaraZajac/KAT-GUI/releases/tag/v2.0.0) and
+[KAT Mobile](https://github.com/KaraZajac/KAT-Mobile/releases/tag/v2.0.0) are 2.0.0 together, and these are the first releases
+of the programs that are built on it. The libraries are those of 1.8.0: nothing was changed or taken out, and a program
+moves from 1.8.0 by naming the new tag.
+
 ## [1.8.0] - 2026-12-24
 
 ### Added
