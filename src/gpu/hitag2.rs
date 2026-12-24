@@ -7,18 +7,19 @@
 //! advances `progress` like the CPU path.
 //!
 //! The GPU work runs on a watched thread of its own and sweeps the range in dispatches of about
-//! 150 ms ([`super::watch`]). A GPU that fails partway or stops answering hands the rest of the
-//! range to the CPU, from where its trusted reads got to ([`GpuSearch::Failed`],
-//! [`GpuSearch::Stalled`]).
+//! 150 ms ([`super::watch`]). A GPU that fails partway, stops answering or turns out to be slower
+//! than the CPU hands the rest of the range to the CPU, from where its trusted reads got to
+//! ([`GpuSearch::Failed`], [`GpuSearch::Stalled`], [`GpuSearch::Slower`]).
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 
 use wgpu::util::DeviceExt;
 
 use super::watch::{self, Chunks, Shared, Sweep, Watched, Watchdog};
-use crate::protocols::hitag2_hell::GpuSearch;
+use crate::protocols::hitag2_hell::{BruteForceControl, GpuSearch};
+use crate::protocols::key_search::{Rival, ENGINE_GPU, ENGINE_GPU_STARTING};
 
 /// Most candidates in one dispatch (the candidate buffer's size): 512 × 1024 threads / 64 = 8192
 /// workgroups.
@@ -65,16 +66,16 @@ struct Params {
 }
 
 /// The lowest candidate index in `cands` (searched over `range`) with a state verifying any of
-/// `reqs`. `cancel` stops it at once; `progress` counts candidates scanned; `running` is called
-/// once the GPU has finished its first dispatch (it is coming up until then).
+/// `reqs`. With a `rival` the GPU is timed against the CPU, and stops when it is the slower one.
+/// `ctl.cancel` stops it at once, `ctl.progress` counts the candidates scanned, and `ctl.engine`
+/// says whether the GPU is still coming up.
 pub fn lowest_hit(
     hop: u32,
     reqs: Vec<GpuReq>,
     cands: Arc<[u64]>,
     range: Range<u32>,
-    cancel: &AtomicBool,
-    progress: &AtomicU32,
-    running: &dyn Fn(),
+    rival: Option<Rival>,
+    ctl: &BruteForceControl,
 ) -> GpuSearch {
     let range = range.start..range.end.min(cands.len() as u32);
     if reqs.is_empty() || range.is_empty() {
@@ -87,37 +88,41 @@ pub fn lowest_hit(
     // The backends come up on the GPU thread too: opening one is a driver call as well.
     let work = move |shared: &Shared| {
         #[cfg(feature = "opencl")]
-        if let Some(result) = try_opencl(hop, &reqs, &cands, swept.clone(), shared) {
+        if let Some(result) = try_opencl(hop, &reqs, &cands, swept.clone(), rival, shared) {
             return result;
         }
         super::using(super::InUse::Wgpu);
         shared.doing("opening the GPU");
         match super::context() {
-            Some(ctx) => pollster::block_on(run(ctx, hop, &reqs, &cands, swept, shared)),
+            Some(ctx) => pollster::block_on(run(ctx, hop, &reqs, &cands, swept, rival, shared)),
             None => Err(()),
         }
     };
-    lowest_hit_with(work, range, cancel, progress, running, watch::WATCHDOG)
+    lowest_hit_with(work, range, ctl, watch::WATCHDOG)
 }
 
-/// [`lowest_hit`] with the GPU's `work` (a fake GPU in the tests), which sweeps `range` and answers
-/// with its lowest hit: what it found, or where the CPU goes on from.
+/// [`lowest_hit`] with the GPU's `work` (a fake GPU in the tests), which sweeps `range` and ends at
+/// its lowest hit: what it found, or where the CPU goes on from.
 pub(crate) fn lowest_hit_with(
-    work: impl FnOnce(&Shared) -> Result<Option<u32>, ()> + Send + 'static,
+    work: impl FnOnce(&Shared) -> Result<Sweep, ()> + Send + 'static,
     range: Range<u32>,
-    cancel: &AtomicBool,
-    progress: &AtomicU32,
-    running: &dyn Fn(),
+    ctl: &BruteForceControl,
     watchdog: Watchdog,
 ) -> GpuSearch {
-    let before = progress.load(Ordering::Relaxed);
-    let scanned = |scanned: u64| progress.store(before.saturating_add(scanned as u32), Ordering::Relaxed);
-    let ended = watch::watch(work, cancel, &scanned, running, watchdog);
+    let before = ctl.progress.load(Ordering::Relaxed);
+    ctl.engine.store(ENGINE_GPU_STARTING, Ordering::Relaxed);
+    let scanned = |scanned: u64| ctl.progress.store(before.saturating_add(scanned as u32), Ordering::Relaxed);
+    let running = || ctl.engine.store(ENGINE_GPU, Ordering::Relaxed);
+    let ended = watch::watch(work, &ctl.cancel, &scanned, &running, watchdog);
     let upto = range.start.saturating_add(ended.trusted.done as u32).min(range.end);
+    if ended.rate.is_some() {
+        ctl.rates().gpu = ended.rate;
+    }
     match ended.how {
-        Watched::Done(Ok(Some(idx))) => GpuSearch::Hit(idx),
-        Watched::Done(Ok(None)) if cancel.load(Ordering::Relaxed) => GpuSearch::Cancelled,
-        Watched::Done(Ok(None)) => GpuSearch::NoHit,
+        Watched::Done(Ok(Sweep::Found(hits))) if !hits.is_empty() => GpuSearch::Hit(hits[0] as u32),
+        Watched::Done(Ok(_)) if ctl.cancel.load(Ordering::Relaxed) => GpuSearch::Cancelled,
+        Watched::Done(Ok(Sweep::Slower)) => GpuSearch::Slower { upto },
+        Watched::Done(Ok(_)) => GpuSearch::NoHit,
         // Nothing read: no usable GPU, or one that failed on its first dispatch.
         Watched::Done(Err(())) if ended.scanned == 0 => GpuSearch::Unavailable,
         Watched::Done(Err(())) => GpuSearch::Failed { upto },
@@ -145,8 +150,9 @@ async fn run(
     reqs: &[GpuReq],
     cands: &[u64],
     range: Range<u32>,
+    rival: Option<Rival>,
     shared: &Shared,
-) -> Result<Option<u32>, ()> {
+) -> Result<Sweep, ()> {
     let device = &ctx.device;
     let queue = &ctx.queue;
     let poly = POLY;
@@ -267,10 +273,7 @@ async fn run(
     // "No hit" over the whole range only counts with the GPU still there after the last dispatch
     // ([`watch::still_there`]); a hit is checked on the CPU.
     let swept = u64::from(range.start)..u64::from(range.end);
-    match watch::sweep(swept, CHUNKS, shared, true, dispatch, || watch::still_there(ctx))? {
-        Sweep::Found(hits) => Ok(hits.first().map(|&idx| idx as u32)),
-        Sweep::Done | Sweep::Stopped => Ok(None),
-    }
+    watch::sweep(swept, CHUNKS, shared, true, rival, dispatch, || watch::still_there(ctx))
 }
 
 /// The search on OpenCL, when this one should try it: `None` to go on to wgpu. With
@@ -283,8 +286,9 @@ fn try_opencl(
     reqs: &[GpuReq],
     cands: &[u64],
     range: Range<u32>,
+    rival: Option<Rival>,
     shared: &Shared,
-) -> Option<Result<Option<u32>, ()>> {
+) -> Option<Result<Sweep, ()>> {
     let strict = match super::backend() {
         super::Backend::OpenCl => true,
         super::Backend::Auto if cfg!(target_os = "android") => false,
@@ -306,7 +310,7 @@ fn try_opencl(
     };
     shared.doing("building the OpenCL kernel");
     match OpenClSearch::new(device, hop, reqs) {
-        Ok(search) => Some(search.run(cands, range, shared)),
+        Ok(search) => Some(search.run(cands, range, rival, shared)),
         // A kernel this OpenCL cannot build: with `Auto` the search goes to Vulkan as it would
         // without OpenCL (a phone whose Vulkan works loses nothing), the reason kept.
         Err(why) => {
@@ -353,7 +357,7 @@ impl OpenClSearch {
 
     /// Sweep `range` of `cands`: the same dispatches over the same watched sweep as [`run`], so
     /// progress, cancelling, the watchdog and the CPU's take-over are as with wgpu.
-    fn run(&self, cands: &[u64], range: Range<u32>, shared: &Shared) -> Result<Option<u32>, ()> {
+    fn run(&self, cands: &[u64], range: Range<u32>, rival: Option<Rival>, shared: &Shared) -> Result<Sweep, ()> {
         let device = self.device;
         let fail = |why: String| super::note_problem(format!("OpenCL ({}; {}): {why}", device.name, device.version));
         let mut cbuf: Vec<u32> = Vec::with_capacity(MAX_CHUNK as usize * 2);
@@ -384,10 +388,7 @@ impl OpenClSearch {
             Ok(Some(parse_survivors(&words[..need])?.map(u64::from).into_iter().collect()))
         };
         let swept = u64::from(range.start)..u64::from(range.end);
-        match watch::sweep(swept, CHUNKS, shared, true, dispatch, || device.finish().map_err(fail))? {
-            Sweep::Found(hits) => Ok(hits.first().map(|&idx| idx as u32)),
-            Sweep::Done | Sweep::Stopped => Ok(None),
-        }
+        watch::sweep(swept, CHUNKS, shared, true, rival, dispatch, || device.finish().map_err(fail))
     }
 }
 

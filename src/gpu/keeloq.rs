@@ -9,8 +9,9 @@
 //!
 //! The GPU work runs on a watched thread of its own and sweeps the range in dispatches of about
 //! 150 ms, reading the survivors back after each one ([`super::watch`]). A GPU that fails partway
-//! (a device error, a survivor buffer that overflows) or stops answering hands the rest of the
-//! range to the CPU, with the survivors of the part it got through.
+//! (a device error, a survivor buffer that overflows), stops answering or turns out to be slower
+//! than the CPU hands the rest of the range to the CPU, with the survivors of the part it got
+//! through.
 
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -20,7 +21,9 @@ use wgpu::util::DeviceExt;
 
 use super::watch::{self, Chunks, Shared, Sweep, Watched, Watchdog};
 use crate::protocols::keeloq_bf::{device_key, layout, Control, Frame, GpuFilter};
-use crate::protocols::key_search::{ENGINE_CPU_GPU_FAILED, ENGINE_CPU_GPU_STALLED, ENGINE_GPU, ENGINE_GPU_STARTING};
+use crate::protocols::key_search::{
+    Rival, ENGINE_CPU_FASTER, ENGINE_CPU_GPU_FAILED, ENGINE_CPU_GPU_STALLED, ENGINE_GPU, ENGINE_GPU_STARTING,
+};
 
 /// Below this many candidates the CPU is used (setup cost, and it keeps the unit tests GPU-free).
 const MIN_RANGE: u64 = 1 << 24;
@@ -58,9 +61,10 @@ struct FrameGpu {
 }
 
 /// The candidate manufacturer keys (`man`, i.e. candidate `<< shift`) the GPU keeps for `range`
-/// and how far it got, or [`GpuFilter::Declined`] for the CPU. `ctl.cancel` stops it; `ctl.tested`
-/// tracks progress and `ctl.engine` says what runs.
-pub fn filter(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control) -> GpuFilter {
+/// and how far it got, or [`GpuFilter::Declined`] for the CPU. With a `rival` the GPU is timed
+/// against the CPU, and stops when it is the slower one. `ctl.cancel` stops it; `ctl.tested` tracks
+/// progress and `ctl.engine` says what runs.
+pub fn filter(frames: &[Frame], learning: u32, range: Range<u64>, rival: Option<Rival>, ctl: &Control) -> GpuFilter {
     let (shift, width) = layout(learning);
     let end = range.end.min(1 << width);
     // Set aside by an earlier search (or type): no thread, and the progress line keeps its note.
@@ -80,7 +84,7 @@ pub fn filter(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control)
         super::using(super::InUse::Wgpu);
         shared.doing("opening the GPU");
         match super::context() {
-            Some(ctx) => pollster::block_on(run(ctx, &gpu_frames, shift, width, swept, shared)),
+            Some(ctx) => pollster::block_on(run(ctx, &gpu_frames, (shift, width), swept, rival, shared)),
             None => Err(()),
         }
     };
@@ -88,10 +92,9 @@ pub fn filter(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control)
 }
 
 /// [`filter`] with the GPU's `work` (a fake GPU in the tests) over `range`, within the learning
-/// type's space: `work` sweeps it and answers whether it got to the end (`false`: told to stop),
-/// leaving its survivors (candidates) in what it trusted.
+/// type's space: `work` sweeps it, leaving its survivors (candidates) in what it trusted.
 pub(crate) fn filter_with(
-    work: impl FnOnce(&Shared) -> Result<bool, ()> + Send + 'static,
+    work: impl FnOnce(&Shared) -> Result<Sweep, ()> + Send + 'static,
     learning: u32,
     range: Range<u64>,
     ctl: &Control,
@@ -108,11 +111,15 @@ pub(crate) fn filter_with(
     let ended = watch::watch(work, &ctl.cancel, &progress, &running, watchdog);
     let upto = range.start.saturating_add(ended.trusted.done).min(range.end);
     let mans: Vec<u64> = ended.trusted.found.iter().filter(|c| range.contains(c)).map(|&c| c << shift).collect();
+    if ended.rate.is_some() {
+        ctl.rates().gpu = ended.rate;
+    }
     let kept = |upto: u64, handover: Option<u8>| GpuFilter::Kept { mans, upto, handover };
     match ended.how {
-        Watched::Done(Ok(true)) => kept(range.end, None),
+        Watched::Done(Ok(Sweep::Done)) => kept(range.end, None),
+        Watched::Done(Ok(Sweep::Slower)) => kept(upto, Some(ENGINE_CPU_FASTER)),
         // Cancelled: what the GPU got through is kept, as the CPU search keeps its keys.
-        Watched::Done(Ok(false)) | Watched::Cancelled | Watched::CancelledStuck(_) => kept(upto, None),
+        Watched::Done(Ok(_)) | Watched::Cancelled | Watched::CancelledStuck(_) => kept(upto, None),
         // Nothing read: no usable GPU, or one that failed on its first dispatch.
         Watched::Done(Err(())) if ended.scanned == 0 => GpuFilter::Declined,
         Watched::Done(Err(())) => kept(upto, Some(ENGINE_CPU_GPU_FAILED)),
@@ -120,15 +127,15 @@ pub(crate) fn filter_with(
     }
 }
 
-/// Sweep `range` on the GPU; true once all of it is read and trusted, false when told to stop.
+/// Sweep `range` on the GPU; `layout` is the learning type's (shift, width).
 async fn run(
     ctx: &super::Context,
     frames: &[FrameGpu],
-    shift: u32,
-    width: u32,
+    (shift, width): (u32, u32),
     range: Range<u64>,
+    rival: Option<Rival>,
     shared: &Shared,
-) -> Result<bool, ()> {
+) -> Result<Sweep, ()> {
     let device = &ctx.device;
     let queue = &ctx.queue;
 
@@ -240,10 +247,7 @@ async fn run(
         staging.unmap();
         survivors.map(Some)
     };
-    match watch::sweep(range, CHUNKS, shared, false, dispatch, || watch::still_there(ctx))? {
-        Sweep::Done => Ok(true),
-        Sweep::Stopped | Sweep::Found(_) => Ok(false),
-    }
+    watch::sweep(range, CHUNKS, shared, false, rival, dispatch, || watch::still_there(ctx))
 }
 
 /// Decode a dispatch's survivor buffer (`[count, lo_0, hi_0, lo_1, hi_1, …]`) into candidates;

@@ -3,6 +3,25 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Changed
+
+- **A key search runs on the faster of GPU and CPU** (HiTag2 and KeeLoq magic serial). It always ran on the GPU when there
+  was one, but a phone's or an integrated GPU can be much slower than the CPU beside it: a HiTag2 search needs up to 2 h
+  54 min on a Snapdragon 8 Gen 3's GPU and up to 51 min on its CPU
+  ([KAT-Mobile #15](https://github.com/KaraZajac/KAT-Mobile/issues/15)), and an Intel UHD 630 needs two to three times as
+  long as the CPU it is built into. The CPU now takes the first candidates for a few seconds (5 for HiTag2, 2 for KeeLoq),
+  the GPU goes on from there and is timed for as long once its dispatches have settled, and hands the rest back if the CPU
+  is more than a quarter faster. Both search while they are timed. A backend that was chosen (`Backend::Vulkan`,
+  `Backend::OpenCl`, `KAT_GPU_BACKEND`) is used without being timed.
+
+### Added
+
+- `key_search::ENGINE_CPU_TIMED` and `ENGINE_CPU_FASTER`, for a search's progress line: the CPU being timed, and the CPU
+  doing the rest because it is the faster one. A program that does not know them can show them as the CPU.
+- `rates` in both searches' controls (`key_search::Rates`): how many candidates a second each engine tried.
+
 ## [2.0.0] - 2026-12-24
 
 One number for all of KAT: this library, [KAT](https://github.com/KaraZajac/KAT/releases/tag/v2.0.0),

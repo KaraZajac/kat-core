@@ -15,7 +15,8 @@
 //! one-key-per-thread port is slower than KAT's AVX2 search. See `keeloq.wgsl`.
 //!
 //! Both searches run their GPU work on a watched thread of their own ([`watch`]): a GPU that stops
-//! answering is set aside ([`give_up`]) and the CPU goes on from where the GPU got to.
+//! answering is set aside ([`give_up`]) and the CPU goes on from where the GPU got to. So does a GPU
+//! that is slower than the CPU, which a search finds out by timing both ([`timed`]).
 
 pub mod hitag2;
 pub mod keeloq;
@@ -34,7 +35,9 @@ use std::sync::{
 #[repr(u8)]
 pub enum Backend {
     /// wgpu (Vulkan, Metal, DX12) on the desktop. On Android, a HiTag2 search goes to OpenCL first
-    /// when the phone's OpenCL GPU is a Qualcomm Adreno (KAT-Mobile #15), else to Vulkan.
+    /// when the phone's OpenCL GPU is a Qualcomm Adreno (KAT-Mobile #15), else to Vulkan. The GPU is
+    /// timed against the CPU, and the faster one does the rest of the search ([`timed`]); a backend
+    /// that was chosen is used whatever its speed.
     Auto = 0,
     /// wgpu only.
     Vulkan = 1,
@@ -71,6 +74,13 @@ pub fn backend() -> Backend {
         2 => Backend::OpenCl,
         _ => Backend::Auto,
     })
+}
+
+/// Whether a search times the GPU against the CPU and leaves the rest to the faster one
+/// ([`Timing`](crate::protocols::key_search::Timing)): with [`Backend::Auto`], when there is a GPU
+/// left to time (`gpu_left`).
+pub(crate) fn timed(gpu_left: bool) -> bool {
+    gpu_left && backend() == Backend::Auto
 }
 
 /// The backend a search is bringing up or running, which [`give_up`] sets aside.

@@ -40,8 +40,12 @@
 use std::ops::{BitAnd, BitOr, BitXor, Not, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
-use super::key_search::{ENGINE_CPU, ENGINE_GPU, ENGINE_GPU_STARTING};
+use super::key_search::{
+    Rates, Rival, Timing, ENGINE_CPU, ENGINE_CPU_FASTER, ENGINE_CPU_GPU_FAILED, ENGINE_CPU_GPU_STALLED, ENGINE_CPU_TIMED,
+    ENGINE_GPU, ENGINE_GPU_STARTING,
+};
 
 use super::keeloq_common::{
     keeloq_decrypt, keeloq_magic_serial_type1_learning, keeloq_magic_serial_type2_learning,
@@ -123,6 +127,15 @@ pub struct Control {
     /// `tested` when the CPU took over from a GPU that failed or stopped answering: the progress
     /// line says the CPU goes on from there.
     pub cpu_from: AtomicU64,
+    /// How fast the CPU and the GPU were when the search timed them.
+    pub rates: Mutex<Rates>,
+}
+
+impl Control {
+    /// [`Control::rates`], locked.
+    pub fn rates(&self) -> std::sync::MutexGuard<'_, Rates> {
+        self.rates.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// What a GPU did with a learning type's range ([`crate::gpu::keeloq::filter`]).
@@ -131,11 +144,11 @@ pub struct Control {
 pub enum GpuFilter {
     /// None of it (no usable GPU, or a range too small to be worth it): the CPU searches it all.
     Declined,
-    /// It searched the range up to `upto` — to its end, or to where it was cancelled, failed or
-    /// stopped answering — and kept `mans` there, a superset of the keys there. The CPU searches
-    /// the rest; `handover` is its engine for the progress line
-    /// ([`super::key_search::ENGINE_CPU_GPU_FAILED`] or `…_STALLED`), `None` when the GPU finished
-    /// or was cancelled.
+    /// It searched the range up to `upto` — to its end, or to where it was cancelled, failed,
+    /// stopped answering or turned out to be the slower one — and kept `mans` there, a superset of
+    /// the keys there. The CPU searches the rest; `handover` is its engine for the progress line
+    /// ([`ENGINE_CPU_GPU_FAILED`], [`ENGINE_CPU_GPU_STALLED`] or [`ENGINE_CPU_FASTER`]), `None` when
+    /// the GPU finished or was cancelled.
     Kept { mans: Vec<u64>, upto: u64, handover: Option<u8> },
 }
 
@@ -234,49 +247,80 @@ fn outcome(mut found: Vec<Candidate>, cancelled: bool) -> Outcome {
     }
 }
 
-/// Try the candidates `range` of one learning type on all cores, on the GPU when there is one. A
-/// candidate is the unknown part of the manufacturer key (see the module doc); the result is sorted
-/// closest counters first.
+/// How the engines are timed: shorter than for a HiTag2 search, since a type of 2^32 candidates takes
+/// seconds, and a unit of them milliseconds.
+#[cfg(feature = "gpu")]
+const TIMING: Timing =
+    Timing { each: std::time::Duration::from_secs(2), settle: std::time::Duration::from_secs(10) };
+
+/// Try the candidates `range` of one learning type on all cores, or on the GPU when there is one and
+/// it is not slower. A candidate is the unknown part of the manufacturer key (see the module doc);
+/// the result is sorted closest counters first.
 pub fn search_range(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control) -> Vec<Candidate> {
     #[cfg(feature = "gpu")]
     {
-        let gpu = |range: Range<u64>| crate::gpu::keeloq::filter(frames, learning, range, ctl);
-        search_range_using(frames, learning, range, ctl, Some(&gpu))
+        let gpu = |range: Range<u64>, rival: Option<Rival>| crate::gpu::keeloq::filter(frames, learning, range, rival, ctl);
+        let timing = crate::gpu::timed(!crate::gpu::given_up()).then_some(TIMING);
+        search_range_using(frames, learning, range, ctl, Some(&gpu), timing)
     }
     #[cfg(not(feature = "gpu"))]
-    search_range_using(frames, learning, range, ctl, None)
+    search_range_using(frames, learning, range, ctl, None, None)
 }
+
+/// A GPU's search of a range, timed against the CPU when there is a [`Rival`] ([`search_range_using`]).
+type GpuRun<'a> = &'a dyn Fn(Range<u64>, Option<Rival>) -> GpuFilter;
 
 /// [`search_range`] with the GPU given (`None`: the CPU only; a fake GPU in the tests). The GPU
 /// keeps the candidates that pass every frame's button/discriminator check (a superset), and
 /// `verify` finalises them, so the result is identical to the CPU scan. A GPU that declines takes
 /// none of the range; one that fails or stops answering partway hands the rest to the CPU, from
 /// where its trusted reads got to.
+///
+/// With a `timing` the CPU takes the first candidates and the GPU is timed on the ones after them:
+/// one that is slower than the CPU leaves it the rest, and the learning types after this one. The
+/// CPU is timed once per search, since the types take it as long per candidate.
 fn search_range_using(
     frames: &[Frame],
     learning: u32,
     range: Range<u64>,
     ctl: &Control,
-    gpu: Option<&dyn Fn(Range<u64>) -> GpuFilter>,
+    gpu: Option<GpuRun<'_>>,
+    timing: Option<Timing>,
 ) -> Vec<Candidate> {
     let mut found: Vec<Candidate> = Vec::new();
     let mut range = range;
+    let gpu = gpu.filter(|_| ctl.engine.load(Ordering::Relaxed) != ENGINE_CPU_FASTER);
+    let timing = timing.filter(|_| gpu.is_some());
+    let timed = ctl.rates().cpu;
+    if let (Some(timing), None) = (timing, timed) {
+        ctl.engine.store(ENGINE_CPU_TIMED, Ordering::Relaxed);
+        let started = Instant::now();
+        let upto;
+        (found, upto) = cpu_range(frames, learning, range.clone(), Some(started + timing.each), ctl);
+        if upto >= range.end || ctl.cancel.load(Ordering::Relaxed) {
+            found.sort_by_key(|c| (c.spread(), c.man_key));
+            return found;
+        }
+        ctl.rates().cpu = Some((upto - range.start) as f64 / started.elapsed().as_secs_f64());
+        range.start = upto;
+    }
     if let Some(gpu) = gpu {
+        let rate = ctl.rates().cpu;
+        let rival = timing.zip(rate).map(|(timing, rate)| Rival { rate, timing });
         let tested_before = ctl.tested.load(Ordering::Relaxed);
-        match gpu(range.clone()) {
+        match gpu(range.clone(), rival) {
             GpuFilter::Declined => {
                 // One that failed on its first dispatch may have counted some of the range: the CPU
                 // scan below redoes all of it, so drop that (the bar would pass 100 %).
                 ctl.tested.store(tested_before, Ordering::Relaxed);
-                if matches!(ctl.engine.load(Ordering::Relaxed), ENGINE_GPU | ENGINE_GPU_STARTING) {
+                if matches!(ctl.engine.load(Ordering::Relaxed), ENGINE_GPU | ENGINE_GPU_STARTING | ENGINE_CPU_TIMED) {
                     ctl.engine.store(ENGINE_CPU, Ordering::Relaxed);
                 }
             }
             GpuFilter::Kept { mans, upto, handover } => {
-                found = mans
-                    .into_iter()
-                    .filter_map(|man| verify(frames, learning, man).map(|counters| Candidate { learning, man_key: man, counters }))
-                    .collect();
+                found.extend(mans.into_iter().filter_map(|man| {
+                    verify(frames, learning, man).map(|counters| Candidate { learning, man_key: man, counters })
+                }));
                 // The bar goes back to where the GPU's trusted reads got to (it counted reads it
                 // did not get to trust), and the CPU goes on from there.
                 let upto = upto.clamp(range.start, range.end.max(range.start));
@@ -284,23 +328,32 @@ fn search_range_using(
                 ctl.tested.store(done, Ordering::Relaxed);
                 if let Some(engine) = handover {
                     ctl.engine.store(engine, Ordering::Relaxed);
-                    ctl.cpu_from.store(done, Ordering::Relaxed);
+                    if matches!(engine, ENGINE_CPU_GPU_FAILED | ENGINE_CPU_GPU_STALLED) {
+                        ctl.cpu_from.store(done, Ordering::Relaxed);
+                    }
                 }
                 range = upto..range.end;
             }
         }
     }
-    found.extend(cpu_range(frames, learning, range, ctl));
+    found.extend(cpu_range(frames, learning, range, None, ctl).0);
     found.sort_by_key(|c| (c.spread(), c.man_key));
     found
 }
 
-/// The CPU scan of [`search_range`]: the candidates `range` of one learning type on all cores.
-fn cpu_range(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control) -> Vec<Candidate> {
+/// The CPU scan of [`search_range`]: the candidates `range` of one learning type on all cores, for no
+/// longer than `until`. What it found, and how far it got: every candidate below there was tried.
+fn cpu_range(
+    frames: &[Frame],
+    learning: u32,
+    range: Range<u64>,
+    until: Option<Instant>,
+    ctl: &Control,
+) -> (Vec<Candidate>, u64) {
     let (shift, width) = layout(learning);
     let end = range.end.min(1 << width);
     if range.start >= end {
-        return Vec::new();
+        return (Vec::new(), range.end);
     }
     let first = frames[0];
     let known = device_key(learning, first.fix, 0);
@@ -312,7 +365,7 @@ fn cpu_range(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control) 
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| loop {
-                if ctl.cancel.load(Ordering::Relaxed) {
+                if ctl.cancel.load(Ordering::Relaxed) || until.is_some_and(|t| Instant::now() >= t) {
                     break;
                 }
                 let unit = next.fetch_add(UNIT, Ordering::Relaxed);
@@ -325,7 +378,8 @@ fn cpu_range(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control) 
             });
         }
     });
-    found.into_inner().unwrap()
+    let upto = next.into_inner();
+    (found.into_inner().unwrap(), if upto >= end { range.end } else { upto.max(range.start) })
 }
 
 /// (shift, width) of the unknown part of the manufacturer key.
@@ -658,7 +712,6 @@ fn pass_mask<W: Lanes>(plain: &[W; 32], fix: u32) -> W {
 #[cfg(test)]
 mod tests {
     use super::super::keeloq_common::{keeloq_encrypt, keeloq_keystore};
-    use super::super::key_search::{ENGINE_CPU_GPU_FAILED, ENGINE_CPU_GPU_STALLED};
     use super::*;
 
     /// A frame the remote would send: `plain` = button, discriminator (serial & 0x3FF), counter.
@@ -779,8 +832,8 @@ mod tests {
         let run = |answer: GpuFilter| {
             let ctl = Control::default();
             let answer = std::cell::RefCell::new(Some(answer));
-            let gpu = |_: Range<u64>| answer.borrow_mut().take().expect("asked once");
-            let found = search_range_using(&frames, learning, range.clone(), &ctl, Some(&gpu));
+            let gpu = |_: Range<u64>, _: Option<Rival>| answer.borrow_mut().take().expect("asked once");
+            let found = search_range_using(&frames, learning, range.clone(), &ctl, Some(&gpu), None);
             let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
             (found, ctl.engine.load(Ordering::Relaxed), load(&ctl.cpu_from), load(&ctl.tested))
         };
@@ -801,6 +854,76 @@ mod tests {
         assert_eq!((all.0, all.3), (want, 6000));
     }
 
+    /// With a [`Timing`] the CPU takes the first candidates of the first type, for its time, and the
+    /// GPU goes on where it stopped, knowing the CPU's rate. The next type is the GPU's from its
+    /// start, timed against the same rate; and once the GPU is seen to be slower, the CPU does the
+    /// rest of that type and the ones after it.
+    #[test]
+    fn the_cpu_is_timed_before_the_gpu() {
+        use std::time::Duration;
+
+        let (learning, man, fix) = (lt::MAGIC_SERIAL_TYPE_1, 0xED2A_91C3u64, 0x20C4_9A51);
+        let frames = press_frames(learning, man, fix);
+        let want = vec![Candidate { learning, man_key: man, counters: vec![0x0412, 0x0413] }];
+        // A thread that has its unit finishes it, so the CPU does up to one for each: many fewer than
+        // there are before the key's.
+        let timing = Timing { each: Duration::from_millis(1), settle: Duration::ZERO };
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        let range = man - 2 * cores * UNIT..man + 1000;
+        let asked = Mutex::new(Vec::new());
+        let ctl = Control::default();
+        let run = |range: Range<u64>, answer: &dyn Fn(Range<u64>) -> GpuFilter| {
+            let gpu = |range: Range<u64>, rival: Option<Rival>| {
+                asked.lock().unwrap().push((range.clone(), rival.expect("timed").rate));
+                answer(range)
+            };
+            search_range_using(&frames, learning, range, &ctl, Some(&gpu), Some(timing))
+        };
+        let engine = || ctl.engine.load(Ordering::Relaxed);
+        let tested = || ctl.tested.load(Ordering::Relaxed);
+
+        // The first type: the GPU finds the key in what the CPU left it.
+        let all = |range: Range<u64>| {
+            assert_eq!(engine(), ENGINE_CPU_TIMED);
+            GpuFilter::Kept { mans: vec![man], upto: range.end, handover: None }
+        };
+        assert_eq!(run(range.clone(), &all), want);
+        let (given, rate) = asked.lock().unwrap().pop().expect("the GPU was asked");
+        assert!(given.start <= range.start + cores * UNIT && given.end == range.end, "{given:?} of {range:?}");
+        assert!(rate > 0.0 || given.start == range.start, "{rate}");
+        assert_eq!((ctl.rates().cpu, tested()), (Some(rate), range.end - range.start));
+        // The next one is the GPU's from its start, until it is seen to be slower.
+        let slower = |_: Range<u64>| GpuFilter::Kept { mans: Vec::new(), upto: man - 1000, handover: Some(ENGINE_CPU_FASTER) };
+        assert_eq!(run(range.clone(), &slower), want);
+        assert_eq!(asked.lock().unwrap().pop(), Some((range.clone(), rate)));
+        assert_eq!((engine(), ctl.cpu_from.load(Ordering::Relaxed)), (ENGINE_CPU_FASTER, 0));
+        assert_eq!(tested(), 2 * (range.end - range.start));
+        // The one after that is the CPU's.
+        assert_eq!(run(man - 1000..man + 1000, &|_| panic!("the CPU is faster")), want);
+        assert_eq!(engine(), ENGINE_CPU_FASTER);
+    }
+
+    /// A range the CPU gets through in its time needs no GPU, and says nothing about the CPU's rate;
+    /// without a usable GPU, the CPU goes on.
+    #[test]
+    fn timing_a_search_the_cpu_can_do() {
+        use std::time::Duration;
+
+        let (learning, man, fix) = (lt::MAGIC_SERIAL_TYPE_1, 0x6D2A_91C3u64, 0x20C4_9A51);
+        let frames = press_frames(learning, man, fix);
+        let want = vec![Candidate { learning, man_key: man, counters: vec![0x0412, 0x0413] }];
+        let ctl = Control::default();
+        let gpu = |_: Range<u64>, _: Option<Rival>| -> GpuFilter { panic!("the CPU is through") };
+        let long = Timing { each: Duration::from_secs(600), settle: Duration::ZERO };
+        assert_eq!(search_range_using(&frames, learning, man - 3000..man + 3000, &ctl, Some(&gpu), Some(long)), want);
+        assert_eq!(*ctl.rates(), Rates::default());
+        let ctl = Control::default();
+        let none = |_: Range<u64>, _: Option<Rival>| GpuFilter::Declined;
+        let at_once = Timing { each: Duration::ZERO, settle: Duration::ZERO };
+        assert_eq!(search_range_using(&frames, learning, man - 3000..man + 3000, &ctl, Some(&none), Some(at_once)), want);
+        assert_eq!((ctl.engine.load(Ordering::Relaxed), ctl.tested.load(Ordering::Relaxed)), (ENGINE_CPU, 6000));
+    }
+
     /// The hand-over end to end: a fake GPU (dispatches of 512 candidates, keeping those that
     /// verify, or none) through the real watcher and sweep, failing or hanging at one dispatch. A
     /// key kept before that is the GPU's find; the CPU goes on from the last trusted read, which
@@ -810,7 +933,7 @@ mod tests {
     fn a_failing_gpu_hands_the_rest_to_the_cpu() {
         use crate::gpu::keeloq::filter_with;
         use crate::gpu::watch::{sweep, Chunks, Shared, Sweep, TEST_WATCHDOG};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         /// The fake GPU's dispatch (counted from 1) that fails, or never finishes.
         #[derive(Clone, Copy)]
@@ -829,7 +952,7 @@ mod tests {
         let want = vec![Candidate { learning, man_key: man, counters: vec![0x0412, 0x0413] }];
         let fake = |blind: bool, fault: Fault| {
             let swept = range.clone();
-            move |shared: &Shared| -> Result<bool, ()> {
+            move |shared: &Shared| -> Result<Sweep, ()> {
                 let mut count = 0;
                 let dispatch = |from: u64, n: u64| {
                     count += 1;
@@ -847,14 +970,14 @@ mod tests {
                     Ok(Some(kept.collect()))
                 };
                 let chunks = Chunks { first: 512, max: 512, quantum: 32 };
-                Ok(sweep(swept, chunks, shared, false, dispatch, || Ok(()))? == Sweep::Done)
+                sweep(swept, chunks, shared, false, None, dispatch, || Ok(()))
             }
         };
         let search = |blind: bool, fault: Fault| {
             let ctl = Control::default();
-            let gpu = |range: Range<u64>| filter_with(fake(blind, fault), learning, range, &ctl, TEST_WATCHDOG);
+            let gpu = |range: Range<u64>, _: Option<Rival>| filter_with(fake(blind, fault), learning, range, &ctl, TEST_WATCHDOG);
             let started = Instant::now();
-            let found = search_range_using(&frames, learning, range.clone(), &ctl, Some(&gpu));
+            let found = search_range_using(&frames, learning, range.clone(), &ctl, Some(&gpu), None);
             let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
             (found, ctl.engine.load(Ordering::Relaxed), load(&ctl.cpu_from), load(&ctl.tested), started.elapsed())
         };
@@ -879,6 +1002,41 @@ mod tests {
         assert_eq!((found, from), (want, covered(5)));
     }
 
+    /// [`search_range`] on the GPU if there is one, whatever its speed.
+    #[cfg(feature = "gpu")]
+    fn search_range_on_gpu(frames: &[Frame], learning: u32, range: Range<u64>, ctl: &Control) -> Vec<Candidate> {
+        let gpu = |range: Range<u64>, rival: Option<Rival>| crate::gpu::keeloq::filter(frames, learning, range, rival, ctl);
+        search_range_using(frames, learning, range, ctl, Some(&gpu), None)
+    }
+
+    /// The real GPU timed against the real CPU on type 8: the faster one does the rest of the search
+    /// and finds the key. Prints both rates; needs a GPU, half a minute, and a machine that is not
+    /// busy with something else (the HiTag2 search's test of the same name says how to choose the GPU).
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore]
+    fn the_faster_engine_finds_the_key() {
+        use super::super::key_search::cpu_is_faster;
+
+        let magic3 = keeloq_keystore().iter().find(|k| k.name == "Magic_3").expect("Magic_3").key;
+        let frames: Vec<Frame> =
+            [0x1DB4_F14A_8490_B004u64, 0x28C9_83D1_8490_B002, 0xEF48_E816_8490_B009].map(Frame::from_data).into();
+        let unknown = magic3 >> 24;
+        let ctl = Control::default();
+        let started = Instant::now();
+        let gpu = |range: Range<u64>, rival: Option<Rival>| {
+            crate::gpu::keeloq::filter(&frames, lt::MAGIC_SERIAL_TYPE_3, range, rival, &ctl)
+        };
+        let range = unknown - 12_000_000_000..unknown + 1000;
+        let found = search_range_using(&frames, lt::MAGIC_SERIAL_TYPE_3, range, &ctl, Some(&gpu), Some(TIMING));
+        let (engine, rates) = (ctl.engine.load(Ordering::Relaxed), *ctl.rates());
+        eprintln!("keys a second: {rates:.0?} ({:?}), {:.1} s, engine {engine}", crate::gpu::description_if_up(), started.elapsed().as_secs_f64());
+        assert_eq!(found.iter().map(|c| c.man_key).collect::<Vec<_>>(), [magic3]);
+        // A GPU so fast that it is through before its time is up was not timed.
+        let slower = rates.cpu.zip(rates.gpu).is_some_and(|(cpu, gpu)| cpu_is_faster(cpu, gpu));
+        assert_eq!(engine, if slower { ENGINE_CPU_FASTER } else { ENGINE_GPU }, "{:?}", crate::gpu::last_problem());
+    }
+
     /// The GPU filter (feature `gpu`) and the CPU scan return the same candidate for a planted key:
     /// a narrow window stays on the CPU, a window ≥ the GPU threshold runs the kernel. Needs a GPU,
     /// so it is ignored (CI has none); run with `cargo test --features gpu -- --ignored gpu_search`.
@@ -897,7 +1055,7 @@ mod tests {
             // Narrow window (< MIN_RANGE): the CPU path.
             let cpu = search_range(&frames, learning, man - 1000..man + 1000, &Control::default());
             // Window ≥ 2^24 (MIN_RANGE): the GPU kernel filters, the CPU verify finalises.
-            let gpu = search_range(&frames, learning, (man - (1 << 23))..(man + (1 << 23)), &Control::default());
+            let gpu = search_range_on_gpu(&frames, learning, (man - (1 << 23))..(man + (1 << 23)), &Control::default());
             assert_eq!(cpu, want, "type {learning} cpu");
             assert_eq!(gpu, want, "type {learning} gpu");
         }
@@ -918,7 +1076,7 @@ mod tests {
             [0x1DB4_F14A_8490_B004u64, 0x28C9_83D1_8490_B002, 0xEF48_E816_8490_B009].map(Frame::from_data).into();
         let unknown = magic3 >> 24;
         let cpu = search_range(&frames, lt::MAGIC_SERIAL_TYPE_3, unknown - 3000..unknown + 3000, &Control::default());
-        let gpu = search_range(&frames, lt::MAGIC_SERIAL_TYPE_3, (unknown - (1 << 23))..(unknown + (1 << 23)), &Control::default());
+        let gpu = search_range_on_gpu(&frames, lt::MAGIC_SERIAL_TYPE_3, (unknown - (1 << 23))..(unknown + (1 << 23)), &Control::default());
         assert_eq!(cpu.len(), 1, "cpu");
         assert_eq!(cpu, gpu, "gpu vs cpu");
         assert_eq!(gpu[0].man_key, magic3);
@@ -938,7 +1096,7 @@ mod tests {
         let w: u64 = 1 << 30;
         let ctl = Control::default();
         let t = std::time::Instant::now();
-        let _ = search_range(&frames, lt::MAGIC_SERIAL_TYPE_3, 0..w, &ctl);
+        let _ = search_range_on_gpu(&frames, lt::MAGIC_SERIAL_TYPE_3, 0..w, &ctl);
         let s = t.elapsed().as_secs_f64();
         eprintln!(
             "gpu type8 ({}): {w} candidates in {s:.2} s = {:.0} M/s; full 2^40 ETA {:.0} s",

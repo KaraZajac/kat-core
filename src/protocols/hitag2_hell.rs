@@ -175,8 +175,10 @@
 use std::ops::{BitAnd, BitOr, BitXor, Not, Range};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::hitag2;
+use super::key_search::{Rates, Rival, Timing};
 use super::DecodedSignal;
 
 /// Low 48 bits.
@@ -1004,15 +1006,26 @@ impl Kernel {
 pub struct BruteForceControl {
     pub cancel: AtomicBool,
     pub progress: AtomicU32,
-    /// What the search runs on, for its progress line: [`ENGINE_CPU`], [`ENGINE_GPU_STARTING`],
-    /// [`ENGINE_GPU`], [`ENGINE_CPU_GPU_STALLED`] or [`ENGINE_CPU_GPU_FAILED`].
+    /// What the search runs on, for its progress line ([`super::key_search`]).
     pub engine: AtomicU8,
     /// `progress` when the CPU took over from a GPU that failed or stopped answering: the progress
     /// line says the CPU goes on from there.
     pub cpu_from: AtomicU32,
+    /// How fast the CPU and the GPU were when the search timed them.
+    pub rates: Mutex<Rates>,
 }
 
-pub use super::key_search::{ENGINE_CPU, ENGINE_CPU_GPU_FAILED, ENGINE_CPU_GPU_STALLED, ENGINE_GPU, ENGINE_GPU_STARTING};
+impl BruteForceControl {
+    /// [`BruteForceControl::rates`], locked.
+    pub fn rates(&self) -> std::sync::MutexGuard<'_, Rates> {
+        self.rates.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub use super::key_search::{
+    ENGINE_CPU, ENGINE_CPU_FASTER, ENGINE_CPU_GPU_FAILED, ENGINE_CPU_GPU_STALLED, ENGINE_CPU_TIMED, ENGINE_GPU,
+    ENGINE_GPU_STARTING,
+};
 
 /// What a GPU search answered ([`crate::gpu::hitag2::lowest_hit`]), for [`recover_using`].
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -1030,11 +1043,14 @@ pub enum GpuSearch {
     /// The GPU stopped answering (set aside until KAT exits): its reads are trusted below candidate
     /// `upto`, and the CPU searches the rest.
     Stalled { upto: u32 },
+    /// The GPU was timed and the CPU is the faster one: no hit below candidate `upto`, and the CPU
+    /// searches the rest.
+    Slower { upto: u32 },
 }
 
-/// A GPU search over a range of layer-0 candidates, which calls its second argument once the GPU
-/// runs ([`recover_using`]).
-type GpuRun<'a> = &'a dyn Fn(Range<u32>, &dyn Fn()) -> GpuSearch;
+/// A GPU search over a range of layer-0 candidates, timed against the CPU when there is a [`Rival`]
+/// ([`recover_using`]).
+type GpuRun<'a> = &'a dyn Fn(Range<u32>, Option<Rival>) -> GpuSearch;
 
 /// Result of a search (qDoctor rc 1 / 0 / -1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1053,6 +1069,18 @@ fn search<T: Send>(
     states: impl Fn(u32, &mut Vec<u64>) + Sync,
     check: impl Fn(u32, &[u64]) -> Option<T> + Sync,
 ) -> Result<Option<(u32, T)>, ()> {
+    search_until(range, None, ctl, states, check).0
+}
+
+/// [`search`], for no longer than `until`; with how far it got: without a hit, every candidate below
+/// there was checked, and none from there.
+fn search_until<T: Send>(
+    range: Range<u32>,
+    until: Option<Instant>,
+    ctl: &BruteForceControl,
+    states: impl Fn(u32, &mut Vec<u64>) + Sync,
+    check: impl Fn(u32, &[u64]) -> Option<T> + Sync,
+) -> (Result<Option<(u32, T)>, ()>, u32) {
     let end = range.end;
     let next = AtomicU32::new(range.start);
     let best = AtomicU32::new(u32::MAX);
@@ -1064,7 +1092,7 @@ fn search<T: Send>(
             scope.spawn(|| {
                 let mut found_states = Vec::new();
                 loop {
-                    if ctl.cancel.load(Ordering::Relaxed) {
+                    if ctl.cancel.load(Ordering::Relaxed) || until.is_some_and(|t| Instant::now() >= t) {
                         break;
                     }
                     let c = next.fetch_add(1, Ordering::Relaxed);
@@ -1084,41 +1112,54 @@ fn search<T: Send>(
             });
         }
     });
-    match hit.into_inner().unwrap() {
+    let answer = match hit.into_inner().unwrap() {
         Some(found) => Ok(Some(found)),
         None if ctl.cancel.load(Ordering::Relaxed) => Err(()),
         None => Ok(None),
-    }
+    };
+    (answer, next.into_inner().min(end))
 }
+
+/// How the engines are timed: a full search takes minutes at best, and one candidate up to 0.3 s on
+/// a phone's slower cores.
+#[cfg(feature = "gpu")]
+const TIMING: Timing =
+    Timing { each: std::time::Duration::from_secs(5), settle: std::time::Duration::from_secs(10) };
 
 /// [`recover_key_any`] over layer-0 candidates `range` with lane word `width`.
 fn recover_in(reqs: &[Hitag2Request], range: Range<u32>, width: Width, ctl: &BruteForceControl) -> BruteForceOutcome {
+    #[cfg(feature = "gpu")]
+    let timing = crate::gpu::timed(crate::gpu::hitag2_gpu_left()).then_some(TIMING);
+    #[cfg(not(feature = "gpu"))]
+    let timing = None;
     match reqs.first() {
-        Some(first) => recover_with(&Kernel::new(first.hop, width), reqs, range, ctl),
+        Some(first) => recover_with(&Kernel::new(first.hop, width), reqs, range, ctl, timing),
         None => BruteForceOutcome::NotFound,
     }
 }
 
-/// [`recover_in`] with a prepared kernel (for the requests' hop), on the GPU when there is one.
-fn recover_with(kernel: &Kernel, reqs: &[Hitag2Request], range: Range<u32>, ctl: &BruteForceControl) -> BruteForceOutcome {
+/// [`recover_in`] with a prepared kernel (for the requests' hop): on the GPU when there is one, and
+/// with a `timing` only if it is not slower than the CPU.
+fn recover_with(
+    kernel: &Kernel,
+    reqs: &[Hitag2Request],
+    range: Range<u32>,
+    ctl: &BruteForceControl,
+    timing: Option<Timing>,
+) -> BruteForceOutcome {
     #[cfg(feature = "gpu")]
     {
-        let gpu = |range: Range<u32>, running: &dyn Fn()| match reqs.first() {
-            Some(first) => crate::gpu::hitag2::lowest_hit(
-                first.hop,
-                gpu_requests(reqs),
-                Arc::clone(&kernel.candidates),
-                range,
-                &ctl.cancel,
-                &ctl.progress,
-                running,
-            ),
+        let gpu = |range: Range<u32>, rival: Option<Rival>| match reqs.first() {
+            Some(first) => {
+                let candidates = Arc::clone(&kernel.candidates);
+                crate::gpu::hitag2::lowest_hit(first.hop, gpu_requests(reqs), candidates, range, rival, ctl)
+            }
             None => GpuSearch::NoHit,
         };
-        recover_using(kernel, reqs, range, ctl, Some(&gpu))
+        recover_using(kernel, reqs, range, ctl, Some(&gpu), timing)
     }
     #[cfg(not(feature = "gpu"))]
-    recover_using(kernel, reqs, range, ctl, None)
+    recover_using(kernel, reqs, range, ctl, None, timing)
 }
 
 /// The requests in the GPU kernel's terms.
@@ -1143,12 +1184,16 @@ fn gpu_requests(reqs: &[Hitag2Request]) -> Vec<crate::gpu::hitag2::GpuReq> {
 /// candidate, so the result equals the CPU-only search. A GPU that is missing, fails or stops
 /// answering hands over to the CPU search, which goes on from where the GPU's trusted reads got
 /// to: every candidate below there was read with no hit.
+///
+/// With a `timing` the CPU takes the first candidates and the GPU is timed on the ones after them:
+/// one that is slower than the CPU leaves it the rest ([`Timing`]).
 fn recover_using(
     kernel: &Kernel,
     reqs: &[Hitag2Request],
     range: Range<u32>,
     ctl: &BruteForceControl,
     gpu: Option<GpuRun<'_>>,
+    timing: Option<Timing>,
 ) -> BruteForceOutcome {
     let Some(first) = reqs.first() else {
         return BruteForceOutcome::NotFound;
@@ -1156,7 +1201,7 @@ fn recover_using(
     if reqs.iter().any(|r| r.hop != first.hop) {
         return BruteForceOutcome::NotFound;
     }
-    let range = range.start..range.end.min(kernel.candidates.len() as u32);
+    let mut range = range.start..range.end.min(kernel.candidates.len() as u32);
     let check = |c: u32, states: &[u64]| {
         states.iter().find_map(|&raw| {
             reqs.iter().enumerate().find_map(|(request, req)| {
@@ -1164,23 +1209,45 @@ fn recover_using(
             })
         })
     };
+    let on_cpu = |range: Range<u32>, until: Option<Instant>| {
+        let (answer, upto) = search_until(range, until, ctl, |c, out| kernel.states(c, out), check);
+        let outcome = match answer {
+            Ok(Some((_, key))) => BruteForceOutcome::Found(key),
+            Ok(None) => BruteForceOutcome::NotFound,
+            Err(()) => BruteForceOutcome::Cancelled,
+        };
+        (outcome, upto)
+    };
+    let mut rival = None;
+    if let (Some(timing), Some(_)) = (timing, gpu) {
+        ctl.engine.store(ENGINE_CPU_TIMED, Ordering::Relaxed);
+        let started = Instant::now();
+        let (outcome, upto) = on_cpu(range.clone(), Some(started + timing.each));
+        if outcome != BruteForceOutcome::NotFound || upto >= range.end {
+            return outcome;
+        }
+        let rate = f64::from(upto - range.start) / started.elapsed().as_secs_f64();
+        ctl.rates().cpu = Some(rate);
+        rival = Some(Rival { rate, timing });
+        range.start = upto;
+    }
     let mut cpu_range = range.clone();
     if let Some(gpu) = gpu {
         let before = ctl.progress.load(Ordering::Relaxed);
-        ctl.engine.store(ENGINE_GPU_STARTING, Ordering::Relaxed);
-        let running = || ctl.engine.store(ENGINE_GPU, Ordering::Relaxed);
         // The CPU takes over at candidate `from` for the reason `engine`: the bar goes back to
-        // there (the GPU counted reads it did not get to trust), and the progress line says why
-        // and from where.
+        // there (the GPU counted reads it did not get to trust), and the progress line says why,
+        // and from where if something went wrong.
         let hand_over = |from: u32, engine: u8| {
             let from = from.clamp(range.start, range.end);
             let done = before.saturating_add(from - range.start);
             ctl.progress.store(done, Ordering::Relaxed);
-            ctl.cpu_from.store(done, Ordering::Relaxed);
+            if matches!(engine, ENGINE_CPU_GPU_FAILED | ENGINE_CPU_GPU_STALLED) {
+                ctl.cpu_from.store(done, Ordering::Relaxed);
+            }
             ctl.engine.store(engine, Ordering::Relaxed);
             from..range.end
         };
-        cpu_range = match gpu(range.clone(), &running) {
+        cpu_range = match gpu(range.clone(), rival) {
             GpuSearch::Hit(cidx) => {
                 if range.contains(&cidx) {
                     let mut out = Vec::new();
@@ -1200,13 +1267,10 @@ fn recover_using(
             // A device error, or a GPU that stopped answering (set aside until KAT exits).
             GpuSearch::Failed { upto } => hand_over(upto, ENGINE_CPU_GPU_FAILED),
             GpuSearch::Stalled { upto } => hand_over(upto, ENGINE_CPU_GPU_STALLED),
+            GpuSearch::Slower { upto } => hand_over(upto, ENGINE_CPU_FASTER),
         };
     }
-    match search(cpu_range, ctl, |c, out| kernel.states(c, out), check) {
-        Ok(Some((_, key))) => BruteForceOutcome::Found(key),
-        Ok(None) => BruteForceOutcome::NotFound,
-        Err(()) => BruteForceOutcome::Cancelled,
-    }
+    on_cpu(cpu_range, None).0
 }
 
 /// The lane word searches use.
@@ -1489,9 +1553,9 @@ mod tests {
         Kernel::with_candidates(hop, width, cached_layer0(hop))
     }
 
-    /// [`recover_in`] on a cached kernel.
+    /// [`recover_in`] on a cached kernel, and on the GPU if there is one, whatever its speed.
     fn recover_range(reqs: &[Hitag2Request], range: Range<u32>, width: Width) -> BruteForceOutcome {
-        recover_with(&kernel(reqs[0].hop, width), reqs, range, &BruteForceControl::default())
+        recover_with(&kernel(reqs[0].hop, width), reqs, range, &BruteForceControl::default(), None)
     }
 
     /// Layer-0 index of a register after init (its candidate is `init`'s taps, shifted).
@@ -1545,6 +1609,30 @@ mod tests {
         assert_eq!(recover_range(&[known_request(&KNOWN[0])], cand + 1..cand + 129, Width::W256), BruteForceOutcome::NotFound);
     }
 
+    /// The real GPU timed against the real CPU: the faster one does the rest of the search and finds
+    /// the key. Prints both rates; needs a GPU, a minute, and a machine that is not busy with
+    /// something else. Run it alone; on Linux, for the GPU of one driver:
+    /// `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.x86_64.json`, or on OpenCL:
+    /// `KAT_GPU_BACKEND=opencl`.
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore]
+    fn the_faster_engine_finds_the_key() {
+        use super::super::key_search::cpu_is_faster;
+
+        let (key, .., cand) = KNOWN[0];
+        let req = known_request(&KNOWN[0]);
+        let ctl = BruteForceControl::default();
+        let started = Instant::now();
+        let out = recover_with(&kernel(req.hop, default_width()), &[req], cand - 12_000..cand + 1, &ctl, Some(TIMING));
+        let (engine, rates) = (ctl.engine.load(Ordering::Relaxed), *ctl.rates());
+        eprintln!("candidates a second: {rates:.0?} ({:?}), {:.1} s, engine {engine}", crate::gpu::description_if_up(), started.elapsed().as_secs_f64());
+        assert!(matches!(out, BruteForceOutcome::Found(r) if (r.key, r.candidate) == (key, cand)), "{out:?}");
+        // A GPU so fast that it is through before its time is up was not timed.
+        let slower = rates.cpu.zip(rates.gpu).is_some_and(|(cpu, gpu)| cpu_is_faster(cpu, gpu));
+        assert_eq!(engine, if slower { ENGINE_CPU_FASTER } else { ENGINE_GPU }, "{:?}", crate::gpu::last_problem());
+    }
+
     /// [`gpu_recovers_known_frames`] on OpenCL (feature `opencl`, hitag2.cl): the same keys and
     /// candidates, and the search still on the GPU at the end — a hit the CPU had to take over
     /// would pass on the key alone — so the OpenCL kernel is bit-exact with the WGSL one and the
@@ -1571,7 +1659,7 @@ mod tests {
             let (key, .., cand) = *k;
             let req = known_request(k);
             let ctl = BruteForceControl::default();
-            match recover_with(&kernel(req.hop, Width::W256), &[req], cand.saturating_sub(64)..cand + 64, &ctl) {
+            match recover_with(&kernel(req.hop, Width::W256), &[req], cand.saturating_sub(64)..cand + 64, &ctl, None) {
                 BruteForceOutcome::Found(r) => {
                     assert_eq!(r.key, key, "key for candidate {cand}");
                     assert_eq!(r.candidate, cand, "candidate index");
@@ -1583,7 +1671,7 @@ mod tests {
         let req = known_request(&KNOWN[0]);
         let cand = KNOWN[0].6;
         let ctl = BruteForceControl::default();
-        assert_eq!(recover_with(&kernel(req.hop, Width::W256), &[req], cand + 1..cand + 129, &ctl), BruteForceOutcome::NotFound);
+        assert_eq!(recover_with(&kernel(req.hop, Width::W256), &[req], cand + 1..cand + 129, &ctl, None), BruteForceOutcome::NotFound);
         on_the_gpu(&ctl);
     }
 
@@ -1755,11 +1843,12 @@ mod tests {
         let range = cand - 3..cand + 2;
         let run = |answer: GpuSearch| {
             let ctl = BruteForceControl::default();
-            let gpu = |_: Range<u32>, running: &dyn Fn()| {
-                running();
+            let gpu = |_: Range<u32>, rival: Option<Rival>| {
+                assert!(rival.is_none());
+                ctl.engine.store(ENGINE_GPU, Ordering::Relaxed);
                 answer
             };
-            let out = recover_using(&kernel, &[req], range.clone(), &ctl, Some(&gpu));
+            let out = recover_using(&kernel, &[req], range.clone(), &ctl, Some(&gpu), None);
             let load = |a: &AtomicU32| a.load(Ordering::Relaxed);
             (out, ctl.engine.load(Ordering::Relaxed), load(&ctl.cpu_from), load(&ctl.progress))
         };
@@ -1772,6 +1861,9 @@ mod tests {
         let (out, engine, from, progress) = run(GpuSearch::Failed { upto: cand + 1 });
         assert_eq!(out, BruteForceOutcome::NotFound);
         assert_eq!((engine, from, progress), (ENGINE_CPU_GPU_FAILED, 4, 5), "4 trusted, 1 on the CPU");
+        // Slower than the CPU: the same, with nothing to say about where the CPU took over.
+        let (out, engine, from, progress) = run(GpuSearch::Slower { upto: cand + 1 });
+        assert_eq!((out, engine, from, progress), (BruteForceOutcome::NotFound, ENGINE_CPU_FASTER, 0, 5));
         // No GPU: all of it on the CPU.
         let (out, engine, ..) = run(GpuSearch::Unavailable);
         assert!(found(&out), "{out:?}");
@@ -1786,6 +1878,62 @@ mod tests {
         assert!(found(&out), "{out:?}");
     }
 
+    /// With a [`Timing`] the CPU takes the first candidates, for its time, and the GPU goes on where
+    /// it stopped, knowing the CPU's rate. A GPU that is slower leaves the CPU the rest; a key among
+    /// the first candidates is found without a GPU, and a search cancelled there never asks for one.
+    #[test]
+    fn the_cpu_is_timed_before_the_gpu() {
+        use std::time::Duration;
+
+        let k = &KNOWN[0];
+        let (key, .., cand) = *k;
+        let req = known_request(k);
+        let kernel = kernel(req.hop, default_width());
+        // A thread that has its candidate finishes it, so the CPU does up to one for each: many fewer
+        // than there are before the key's.
+        let timing = Timing { each: Duration::from_millis(1), settle: Duration::ZERO };
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+        let first = cand - 2 * cores;
+        let asked = Mutex::new(None);
+        let run = |range: Range<u32>, answer: GpuSearch, ctl: &BruteForceControl| {
+            let gpu = |range: Range<u32>, rival: Option<Rival>| {
+                assert_eq!(ctl.engine.load(Ordering::Relaxed), ENGINE_CPU_TIMED);
+                *asked.lock().unwrap() = Some((range, ctl.progress.load(Ordering::Relaxed), rival.expect("timed").rate));
+                answer
+            };
+            recover_using(&kernel, &[req], range, ctl, Some(&gpu), Some(timing))
+        };
+        let found = |out: &BruteForceOutcome| matches!(out, BruteForceOutcome::Found(r) if r.key == key && r.candidate == cand);
+
+        let ctl = BruteForceControl::default();
+        let out = run(first..cand + 1, GpuSearch::Slower { upto: cand }, &ctl);
+        assert!(found(&out), "{out:?}");
+        let (range, progress, rate) = asked.lock().unwrap().take().expect("the GPU was asked");
+        assert!(range.start <= first + cores && range.end == cand + 1, "{range:?}");
+        assert_eq!(progress, range.start - first, "the CPU's part is done");
+        assert!(rate > 0.0 || range.start == first, "{rate}");
+        assert_eq!(*ctl.rates(), Rates { cpu: Some(rate), gpu: None });
+        assert_eq!(ctl.engine.load(Ordering::Relaxed), ENGINE_CPU_FASTER);
+        assert_eq!((ctl.progress.load(Ordering::Relaxed), ctl.cpu_from.load(Ordering::Relaxed)), (cand + 1 - first, 0));
+
+        // One without a GPU to use goes on on the CPU, no longer being timed.
+        let ctl = BruteForceControl::default();
+        let out = run(first..cand - cores + 1, GpuSearch::Unavailable, &ctl);
+        assert_eq!((out, ctl.engine.load(Ordering::Relaxed)), (BruteForceOutcome::NotFound, ENGINE_CPU));
+        assert!(asked.lock().unwrap().take().is_some());
+
+        let ctl = BruteForceControl::default();
+        let long = Timing { each: Duration::from_secs(600), ..timing };
+        let gpu = |_: Range<u32>, _: Option<Rival>| -> GpuSearch { panic!("the CPU had found it") };
+        let out = recover_using(&kernel, &[req], cand..cand + 100_000, &ctl, Some(&gpu), Some(long));
+        assert!(found(&out), "{out:?}");
+
+        let ctl = BruteForceControl::default();
+        ctl.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(run(first..cand + 1, GpuSearch::NoHit, &ctl), BruteForceOutcome::Cancelled);
+        assert!(asked.lock().unwrap().is_none());
+    }
+
     /// The hand-over end to end: a fake GPU (one candidate per dispatch, finding `hits` among them)
     /// through the real watcher and sweep, failing or hanging at one dispatch. A key in a dispatch
     /// before that is the GPU's find; the CPU goes on from the last trusted read, which is the one
@@ -1795,7 +1943,7 @@ mod tests {
     fn a_failing_gpu_hands_the_rest_to_the_cpu() {
         use crate::gpu::hitag2::lowest_hit_with;
         use crate::gpu::watch::{sweep, Chunks, Shared, Sweep, TEST_WATCHDOG};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         /// The fake GPU's dispatch (counted from 1) that fails, or never finishes.
         #[derive(Clone, Copy)]
@@ -1811,7 +1959,7 @@ mod tests {
         let range = cand - 4..cand + 3;
         let fake = |hits: Vec<u32>, fault: Fault| {
             let swept = u64::from(range.start)..u64::from(range.end);
-            move |shared: &Shared| -> Result<Option<u32>, ()> {
+            move |shared: &Shared| -> Result<Sweep, ()> {
                 let mut count = 0;
                 let dispatch = |from: u64, n: u64| {
                     count += 1;
@@ -1828,18 +1976,13 @@ mod tests {
                     Ok(Some(hits.iter().map(|&c| u64::from(c)).filter(|c| (from..from + n).contains(c)).collect()))
                 };
                 let one = Chunks { first: 1, max: 1, quantum: 1 };
-                match sweep(swept, one, shared, true, dispatch, || Ok(()))? {
-                    Sweep::Found(found) => Ok(found.first().map(|&c| c as u32)),
-                    Sweep::Done | Sweep::Stopped => Ok(None),
-                }
+                sweep(swept, one, shared, true, None, dispatch, || Ok(()))
             }
         };
         let recover = |hits: Vec<u32>, fault: Fault| {
             let ctl = BruteForceControl::default();
-            let gpu = |range: Range<u32>, running: &dyn Fn()| {
-                lowest_hit_with(fake(hits.clone(), fault), range, &ctl.cancel, &ctl.progress, running, TEST_WATCHDOG)
-            };
-            let out = recover_using(&kernel, &[req], range.clone(), &ctl, Some(&gpu));
+            let gpu = |range: Range<u32>, _: Option<Rival>| lowest_hit_with(fake(hits.clone(), fault), range, &ctl, TEST_WATCHDOG);
+            let out = recover_using(&kernel, &[req], range.clone(), &ctl, Some(&gpu), None);
             (out, ctl.engine.load(Ordering::Relaxed), ctl.cpu_from.load(Ordering::Relaxed))
         };
         let found = |out: &BruteForceOutcome| matches!(out, BruteForceOutcome::Found(r) if r.key == key && r.candidate == cand);
@@ -1854,9 +1997,9 @@ mod tests {
         assert!(found(&out), "{out:?}");
         assert_eq!((engine, from), (ENGINE_CPU_GPU_FAILED, 1));
         // It hangs at dispatch 3: given up within the stall limit, with the same trust.
-        let (cancel, progress) = (AtomicBool::new(false), AtomicU32::new(0));
         let t = Instant::now();
-        let hung = lowest_hit_with(fake(vec![cand], Fault::Hangs(3)), range.clone(), &cancel, &progress, &|| {}, TEST_WATCHDOG);
+        let ctl = BruteForceControl::default();
+        let hung = lowest_hit_with(fake(vec![cand], Fault::Hangs(3)), range.clone(), &ctl, TEST_WATCHDOG);
         assert_eq!(hung, GpuSearch::Stalled { upto: cand - 3 });
         assert!(t.elapsed() < TEST_WATCHDOG.stall + Duration::from_secs(1), "{:?}", t.elapsed());
         // A GPU blind to the key, failing at dispatch 7: the key's dispatch (5) is trusted, so the
@@ -2054,7 +2197,6 @@ mod tests {
     // --test-threads=1 <name>`
     // -----------------------------------------------------------------------------------------
 
-    use std::time::Instant;
 
     /// The six presses of `IMPORTS/opel/2008_opel_vectra.sub` (golden `data` / `extra`, counters
     /// 0x53 … 0x59; the 0x57 press decodes as Renault V1; bit 40 of a Fiat V1 `extra` is the TE

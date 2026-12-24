@@ -19,11 +19,16 @@
 //! resets during a dispatch can report it finished with a stale read, and the next submission
 //! shows the lost device. What the GPU got through and trusted ([`Trusted`]) is where the CPU goes
 //! on from when the GPU fails or stops answering partway.
+//!
+//! A sweep can be timed against the CPU ([`Rival`], [`Pace`]): a GPU that turns out to be the slower
+//! one ends its sweep there, and the CPU goes on in the same way.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::protocols::key_search::{cpu_is_faster, Rival};
 
 /// How long the GPU may take to come up — adapter, kernel compile, first dispatch — before the
 /// search gives it up for the CPU (1.2 s measured on an Intel UHD 630 with a cold shader cache).
@@ -90,6 +95,8 @@ pub(crate) struct Shared {
     pub scanned: AtomicU64,
     /// What the GPU's reads have confirmed so far ([`Reads`]).
     trusted: Mutex<Trusted>,
+    /// The candidates a second the sweep tried when it was timed ([`Pace`]).
+    rate: Mutex<Option<f64>>,
     /// What the GPU thread is doing, for the watcher's reason when it gives up ([`Activity`]).
     activity: Mutex<Activity>,
 }
@@ -206,13 +213,14 @@ pub(crate) enum Watched<T> {
     Stalled(String),
 }
 
-/// A watched GPU search's end: how it ended, the candidates it scanned and what it had trusted
-/// then (where a CPU goes on from).
+/// A watched GPU search's end: how it ended, the candidates it scanned, what it had trusted then
+/// (where a CPU goes on from) and how fast it was, if it was timed.
 #[derive(Debug)]
 pub(crate) struct Ended<T> {
     pub how: Watched<T>,
     pub scanned: u64,
     pub trusted: Trusted,
+    pub rate: Option<f64>,
 }
 
 /// Run `work` on a thread of its own ([`super::THREAD_NAME`]) and wait for its answer, passing its
@@ -237,7 +245,12 @@ pub(crate) fn watch<T: Send + 'static>(
         let _ = tx.send(work(&worker));
     });
     // What the GPU had trusted when the watch ended: a thread given up on may still change it.
-    let end = |how: Watched<T>| Ended { how, scanned: shared.scanned.load(Ordering::Relaxed), trusted: shared.trusted() };
+    let end = |how: Watched<T>| Ended {
+        how,
+        scanned: shared.scanned.load(Ordering::Relaxed),
+        trusted: shared.trusted(),
+        rate: *shared.rate.lock().unwrap_or_else(|e| e.into_inner()),
+    };
     let stuck = |how: Watched<T>, why: &str| {
         (watchdog.give_up)(why);
         end(how)
@@ -311,12 +324,48 @@ pub(crate) enum Sweep {
     /// A dispatch found something and the sweep ends at it (HiTag2's lowest hit; the caller checks
     /// it on the CPU, so it need not wait for the GPU's next answer).
     Found(Vec<u64>),
+    /// Timed, and the CPU is the faster one ([`Pace`]): every read so far is trusted, and the rest
+    /// is the CPU's.
+    Slower,
+}
+
+/// Times a sweep against the CPU ([`Rival`]). What a GPU does per second shows only once its
+/// dispatches have grown to their size, so the timing starts anew with every dispatch that changes
+/// it, for up to [`Timing::settle`](crate::protocols::key_search::Timing); and it starts after the
+/// first one, in which a driver may still finish the kernel.
+struct Pace {
+    rival: Rival,
+    /// When the first dispatch ended.
+    first: Option<Instant>,
+    /// When the timing started, and the candidates read by then.
+    from: (Instant, u64),
+}
+
+impl Pace {
+    fn new(rival: Rival) -> Pace {
+        Pace { rival, first: None, from: (Instant::now(), 0) }
+    }
+
+    /// A dispatch ended at `now`, the `done`th candidate read; `settled`: the next one is as large.
+    /// The candidates a second, once the sweep has been timed for long enough.
+    fn rate(&mut self, now: Instant, done: u64, settled: bool) -> Option<f64> {
+        let starting = self.first.is_none();
+        let first = *self.first.get_or_insert(now);
+        if starting || (!settled && now.saturating_duration_since(first) < self.rival.timing.settle) {
+            self.from = (now, done);
+            return None;
+        }
+        let (since, from) = self.from;
+        let took = now.saturating_duration_since(since);
+        (took >= self.rival.timing.each).then(|| (done - from) as f64 / took.as_secs_f64())
+    }
 }
 
 /// Sweep `range` dispatch by dispatch in increasing order, `chunks` candidates at a time
 /// ([`next_chunk`]). `dispatch(from, n)` runs one dispatch over `from..from + n` and reads it back:
 /// what it found, `None` when told to stop, `Err` on a device error. With `early`, the first
-/// dispatch that finds something ends the sweep. After the last dispatch `settle` sees whether the
+/// dispatch that finds something ends the sweep. With a `rival` the sweep is timed ([`Pace`]) and
+/// ends once it is seen to be the slower one. After the last dispatch `settle` sees whether the
 /// GPU is still there (a reset during the last dispatch shows on the next submission) before its
 /// read is trusted. Counts the candidates of `range` read in [`Shared::scanned`].
 pub(crate) fn sweep(
@@ -324,6 +373,7 @@ pub(crate) fn sweep(
     chunks: Chunks,
     shared: &Shared,
     early: bool,
+    rival: Option<Rival>,
     mut dispatch: impl FnMut(u64, u64) -> Result<Option<Vec<u64>>, ()>,
     settle: impl FnOnce() -> Result<(), ()>,
 ) -> Result<Sweep, ()> {
@@ -336,7 +386,9 @@ pub(crate) fn sweep(
     // phone this round-trip is large and would otherwise collapse the dispatch size to one candidate.
     let mut overhead = Duration::MAX;
     let mut reads = Reads::default();
-    while pos < end {
+    let mut pace = rival.map(Pace::new);
+    let mut slower = false;
+    while pos < end && !slower {
         if shared.stop.load(Ordering::Relaxed) {
             return Ok(Sweep::Stopped);
         }
@@ -360,11 +412,18 @@ pub(crate) fn sweep(
             chunk = next_chunk(chunk, took.saturating_sub(overhead), chunks.max, quantum);
         }
         pos += n;
+        if let Some(timed) = &mut pace {
+            if let Some(rate) = timed.rate(Instant::now(), hi.saturating_sub(range.start), chunk == n) {
+                *shared.rate.lock().unwrap_or_else(|e| e.into_inner()) = Some(rate);
+                slower = cpu_is_faster(timed.rival.rate, rate);
+                pace = None;
+            }
+        }
     }
     shared.doing("checking the GPU after the last dispatch");
     settle()?;
     reads.settle(shared);
-    Ok(Sweep::Done)
+    Ok(if pos < end { Sweep::Slower } else { Sweep::Done })
 }
 
 /// The size of the next dispatch after one of `n` whose GPU compute took `compute`: twice as many
@@ -431,6 +490,7 @@ pub(crate) fn still_there(ctx: &super::Context) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::key_search::Timing;
     use std::sync::atomic::AtomicU32;
 
     /// A worker that does nothing until the watcher stops it (a driver call that never returns,
@@ -555,7 +615,7 @@ mod tests {
             move |shared: &Shared| {
                 let mut calls = 0;
                 let chunks = Chunks { first: 4, max: 4, quantum: 1 };
-                sweep(0..1000, chunks, shared, false, |_, _| {
+                sweep(0..1000, chunks, shared, false, None, |_, _| {
                     calls += 1;
                     if calls < 3 {
                         std::thread::sleep(Duration::from_millis(5));
@@ -682,7 +742,7 @@ mod tests {
                 }
                 Ok(Some(found.iter().copied().filter(|c| (from..from + n).contains(c)).collect()))
             };
-            sweep(range, chunks, shared, false, dispatch, || Ok(()))
+            sweep(range, chunks, shared, false, None, dispatch, || Ok(()))
         }
     }
 
@@ -728,6 +788,7 @@ mod tests {
             chunks,
             &shared,
             false,
+            None,
             |from, n| {
                 seen.push((from, n));
                 Ok(Some(Vec::new()))
@@ -740,7 +801,7 @@ mod tests {
         assert_eq!(shared.trusted(), Trusted { done: 200, found: Vec::new() });
 
         let shared = Shared::default();
-        let found = sweep(0..1000, Chunks { first: 10, max: 10, quantum: 1 }, &shared, true, |from, n| {
+        let found = sweep(0..1000, Chunks { first: 10, max: 10, quantum: 1 }, &shared, true, None, |from, n| {
             Ok(Some((from..from + n).filter(|&c| c == 37 || c == 55).collect()))
         }, || Ok(()));
         assert_eq!(found, Ok(Sweep::Found(vec![37])));
@@ -749,9 +810,75 @@ mod tests {
 
         // A GPU gone after the last dispatch: its read is not trusted.
         let shared = Shared::default();
-        let gone = sweep(0..20, Chunks { first: 10, max: 10, quantum: 1 }, &shared, false, |_, _| Ok(Some(Vec::new())), || Err(()));
+        let gone = sweep(0..20, Chunks { first: 10, max: 10, quantum: 1 }, &shared, false, None, |_, _| Ok(Some(Vec::new())), || Err(()));
         assert_eq!(gone, Err(()));
         assert_eq!(shared.trusted().done, 10);
+    }
+
+    /// A sweep timed against the CPU ([`Rival`]): one far slower than the CPU ends once it was timed,
+    /// with everything it read trusted; one far faster goes on to its end; one whose GPU is gone when
+    /// it is told to stop has failed. Its rate is known either way.
+    #[test]
+    fn a_slower_sweep_leaves_the_rest() {
+        let ms = Duration::from_millis;
+        let timing = Timing { each: ms(30), settle: ms(30) };
+        let run = |cpu: f64, end: u64, gone: bool| {
+            let shared = Shared::default();
+            let dispatch = |_, _| {
+                std::thread::sleep(ms(2));
+                Ok(Some(Vec::new()))
+            };
+            let chunks = Chunks { first: 10, max: 10, quantum: 1 };
+            let ended = sweep(0..end, chunks, &shared, false, Some(Rival { rate: cpu, timing }), dispatch, || if gone { Err(()) } else { Ok(()) });
+            let rate = *shared.rate.lock().unwrap();
+            (ended, shared.scanned.load(Ordering::Relaxed), shared.trusted().done, rate)
+        };
+        let (ended, scanned, trusted, rate) = run(1e12, 1_000_000, false);
+        assert_eq!(ended, Ok(Sweep::Slower));
+        assert!((20..1_000_000).contains(&scanned) && trusted == scanned, "{trusted} of {scanned}");
+        // About ten candidates every 2 ms, or many fewer on a busy machine.
+        assert!(rate.is_some_and(|r| r > 0.0 && r < 50_000.0), "{rate:?}");
+        let (ended, scanned, trusted, rate) = run(1e-6, 400, false);
+        assert_eq!((ended, scanned, trusted), (Ok(Sweep::Done), 400, 400));
+        assert!(rate.is_some());
+        let (ended, scanned, trusted, _) = run(1e12, 1_000_000, true);
+        assert_eq!((ended, trusted), (Err(()), scanned - 10));
+    }
+
+    /// The timing starts when the dispatches have settled at a size: not in the first one, in which
+    /// the driver may still be busy with the kernel, nor while they grow; and it starts anew when
+    /// they change later on. A sweep that never settles is timed all the same.
+    #[test]
+    fn a_sweep_is_timed_at_its_full_size() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let secs = Duration::from_secs;
+        let pace = || Pace::new(Rival { rate: 1.0, timing: Timing { each: secs(5), settle: secs(10) } });
+        // Half a minute for the first dispatch, two that still grow, then 100 candidates a second.
+        let mut p = pace();
+        assert_eq!(p.rate(at(30_000), 4, false), None);
+        assert_eq!(p.rate(at(30_100), 12, false), None);
+        assert_eq!(p.rate(at(30_300), 28, false), None);
+        for n in 1..25 {
+            assert_eq!(p.rate(at(30_300 + n * 200), 28 + n * 20, true), None, "{n}");
+        }
+        assert_eq!(p.rate(at(35_300), 528, true), Some(100.0));
+        // The size changes in the middle of the timing.
+        let mut p = pace();
+        for (ms, done, settled) in [(100, 10, true), (3000, 20, true), (4000, 40, false), (5200, 60, true), (8900, 80, true)] {
+            assert_eq!(p.rate(at(ms), done, settled), None, "{ms}");
+        }
+        assert_eq!(p.rate(at(9000), 540, true), Some(100.0));
+        // Never at rest: timed from the last dispatch that ended within `settle` of the first one.
+        let mut p = pace();
+        for n in 0..29 {
+            assert_eq!(p.rate(at(1000 + n * 500), n * 50, false), None, "{n}");
+        }
+        assert_eq!(p.rate(at(15_500), 1450, false), Some(100.0));
+        // One dispatch longer than the timing.
+        let mut p = pace();
+        assert_eq!(p.rate(at(1000), 1, true), None);
+        assert_eq!(p.rate(at(11_000), 2, true), Some(0.1));
     }
 
     /// Sizes stay multiples of the quantum, within it and the most.
