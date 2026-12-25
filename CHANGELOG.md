@@ -14,8 +14,16 @@ All notable changes to kat-core are documented here. What changed before it was 
   its copies follow each other without a pause and its decoder reports one of them. All are given, also the first, which has the
   preamble before it, and the last, whose final half-bit a recording merges into the silence behind it. What is decoded does
   not change.
+- **Miller code** (delay modulation, Honda V6's): the bits of a frame are laid on its pulses ([`lines`]), and the bench reads
+  and writes it ([`analysis::reverse::Code::Miller`]), where a protocol is known to use it. Of Honda V6's 1,063 presses in the
+  library none had a line; each has its 64 bits now, the decoder's own.
+- **HondaV2&V3** gives V3's timing (250/500 µs) as a variant: a V3 frame's bits are read with it, as sent (its data is made of
+  fields that are no neighbours on the air), and Analyze knows the timing.
 
 ### Fixed
+
+- A Miller frame's place in the pulses is found by half a bit, the clock of its pulses: a pulse of one and a half bits looked
+  off the clock and cut the frame short, so that its line lacked its first bits.
 
 - **PSA no longer reads other remotes' presses as Peugeot ones.** Its doctor-firmware machine completes a frame at the 80th
   bit, whatever follows. 6 of 400 made-up Kia V0 presses were read so, and passed the four-bit XOR checksum, with a serial,

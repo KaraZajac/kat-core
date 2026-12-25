@@ -324,6 +324,11 @@ impl ProtocolDecoder for HondaV2V3Decoder {
         }
     }
 
+    /// V3's: its frames are read with it (the bits on Waveform, Analyze).
+    fn timing_variants(&self) -> Vec<ProtocolTiming> {
+        vec![ProtocolTiming { te_short: V3_TE_SHORT, te_long: V3_TE_LONG, te_delta: V3_TE_DELTA, min_count_bit: V3_MIN_FRAME_BITS }]
+    }
+
     fn supported_frequencies(&self) -> &[u32] {
         &[433_920_000]
     }

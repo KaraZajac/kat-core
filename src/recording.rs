@@ -749,7 +749,10 @@ impl Recording {
         let mut end_us = self.starts[end];
         if let Some(d) = registry().get(&protocol) {
             let timing = d.timing();
-            let timings: Vec<ProtocolTiming> = std::iter::once(timing).chain(d.timing_variants()).collect();
+            // Miller code has pulses of one, one and a half and two bits: its clock is half a bit.
+            let miller = protocols::protocol_info(&protocol).is_some_and(|i| i.encoding == crate::capture::ModulationType::Miller);
+            let clock = |t: ProtocolTiming| if miller { ProtocolTiming { te_short: t.te_short / 2, ..t } } else { t };
+            let timings: Vec<ProtocolTiming> = std::iter::once(timing).chain(d.timing_variants()).map(clock).collect();
             at = frame_place(&self.pulses, at, &timings, signal.data_count_bit);
             at.end = burst_end(&self.pulses, &at, &timings);
             end_us = self.starts[at.end];
@@ -1071,6 +1074,26 @@ mod tests {
             return None;
         }
         Some(open(&path).unwrap())
+    }
+
+    /// Honda V6 (Miller) and HondaV2&V3 (Manchester at V3's 250 µs) have their bits laid on the pulses: Honda V6's are the
+    /// decoder's, the other's as sent (its reported data is made of fields that are not neighbours on the air).
+    #[test]
+    fn honda_v6_and_v2_v3_frames_have_their_bits() {
+        let Some(v6) = library("honda/more/honda_313_lock_long_20.sub") else { return };
+        let presses: Vec<usize> = (0..v6.presses.len()).filter_map(|n| v6.press_copy(n)).collect();
+        // 20 held presses, two blocks each: no two blocks are alike, so each is a press.
+        assert_eq!(presses.len(), 40);
+        for &i in &presses {
+            let line = v6.line(i).expect("a line");
+            let data = v6.frames[i].signal.data;
+            assert!(line.matched && line.count == 64 && line.missing == 0, "press {i}");
+            assert_eq!(line.frame().iter().fold(0u64, |v, s| v << 1 | u64::from(s.bit)), data);
+        }
+        let Some(v3) = library("honda/more/honda_v2_v3_ferrari_10_10.sub") else { return };
+        let presses: Vec<usize> = (0..v3.presses.len()).filter_map(|n| v3.press_copy(n)).collect();
+        assert_eq!(presses.len(), 20);
+        assert!(presses.iter().all(|&i| v3.line(i).is_some_and(|l| !l.matched && l.count >= 100)));
     }
 
     /// Ten presses of five buttons, two each, as the file's name says; every frame's bits are found in

@@ -2411,7 +2411,7 @@ mod tests {
             }
         }
         with_variants.sort();
-        assert_eq!(with_variants, [("Fiat V1", vec![(100, 200)]), ("VAG", vec![(300, 600)])]);
+        assert_eq!(with_variants, [("Fiat V1", vec![(100, 200)]), ("HondaV2&V3", vec![(250, 500)]), ("VAG", vec![(300, 600)])]);
     }
 
     #[test]

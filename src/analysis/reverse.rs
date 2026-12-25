@@ -23,14 +23,16 @@ pub enum Code {
     GapLength,
     /// One level for each bit: high is 1.
     Levels,
+    /// Miller (delay modulation): the level changes in the middle of a 1, and between two 0s (Honda V6).
+    Miller,
 }
 
 impl Code {
-    pub const ALL: [Code; 5] = [Code::Manchester, Code::Differential, Code::PulseWidth, Code::GapLength, Code::Levels];
+    pub const ALL: [Code; 6] = [Code::Manchester, Code::Differential, Code::PulseWidth, Code::GapLength, Code::Levels, Code::Miller];
 
     /// Its bits are cut by a clock. In the others a bit is a pulse, and long or short.
     pub fn is_clocked(self) -> bool {
-        matches!(self, Code::Manchester | Code::Differential | Code::Levels)
+        matches!(self, Code::Manchester | Code::Differential | Code::Levels | Code::Miller)
     }
 
     /// The code a protocol is known to use.
@@ -40,7 +42,8 @@ impl Code {
             ModulationType::DifferentialManchester => Some(Code::Differential),
             ModulationType::Pwm => Some(Code::PulseWidth),
             ModulationType::Nrz => Some(Code::Levels),
-            ModulationType::Miller | ModulationType::Unknown => None,
+            ModulationType::Miller => Some(Code::Miller),
+            ModulationType::Unknown => None,
         }
     }
 
@@ -206,7 +209,12 @@ type Tick = (bool, bool);
 /// The burst cut into ticks. A tick of silence stands before it and after it: either can hold half a bit. With
 /// each tick the pulse it is from.
 fn ticks(burst: &[StoredLevelDuration], r: &Rules) -> (Vec<Tick>, Vec<usize>) {
-    let most = if r.code == Code::Levels { LEVELS_RUN } else { 2.0 };
+    // (A Miller pulse is up to two bits long.)
+    let most = match r.code {
+        Code::Levels => LEVELS_RUN,
+        Code::Miller => 4.0,
+        _ => 2.0,
+    };
     let mut out: Vec<Tick> = vec![(burst.first().is_some_and(|p| !p.level), true)];
     let mut from = vec![0];
     for (i, p) in burst.iter().enumerate() {
@@ -314,6 +322,15 @@ fn on_ticks(ticks: &[Tick], r: &Rules) -> Vec<(Bit, usize)> {
         let sound = a.1 && b.1;
         match r.code {
             Code::Manchester => (sound && a.0 != b.0).then_some(a.0),
+            Code::Miller => {
+                let one = a.0 != b.0;
+                // The level changes between two bits only where both are 0.
+                let between = match k.checked_sub(2).and_then(|i| Some((ticks.get(i)?, ticks.get(i + 1)?))) {
+                    Some((c, d)) if c.1 && d.1 => (d.0 != a.0) == (c.0 == d.0 && !one),
+                    _ => true,
+                };
+                (sound && between).then_some(one)
+            }
             _ => (sound && k.checked_sub(1).is_none_or(|i| ticks[i].0 != a.0)).then_some(a.0 != b.0),
         }
     };
@@ -1032,8 +1049,9 @@ pub fn write(burst: &[StoredLevelDuration], r: &Rules, row: &Row, bits: &[Bit], 
         };
         let size = if r.code == Code::Levels { 1 } else { 2 };
         let begins = |i: usize| places.get(i).map_or(ticks.len(), |p| p.1);
-        // (In a differential code everything behind a bit that was changed is the other way round, up to a pause.)
-        let turns = r.code == Code::Differential;
+        // (In a differential code everything behind a bit that was changed is the other way round, up to a pause. So it is in
+        // Miller code, whose levels say nothing either.)
+        let turns = matches!(r.code, Code::Differential | Code::Miller);
         let pause = |k: usize| !ticks[k].0 && cut[from[k]] == 3 && f64::from(burst[from[k]].duration_us) > 2.5 * r.clock_us;
         let copy = |out: &mut Wire, range: std::ops::Range<usize>| {
             let mut turned = turns && range.start > 0 && !out.out.is_empty() && out.level() != ticks[range.start - 1].0;
@@ -1050,13 +1068,19 @@ pub fn write(burst: &[StoredLevelDuration], r: &Rules, row: &Row, bits: &[Bit], 
         copy(&mut out, 0..begins(row.first));
         for (i, b) in bits.iter().enumerate() {
             match b {
-                // What was not changed is as it was: its halves can be parts of a mark.
-                Some(b) if row.bits.get(i) == Some(&Some(*b)) => copy(&mut out, begins(row.first + i)..(begins(row.first + i) + size).min(ticks.len())),
+                // What was not changed is as it was: its halves can be parts of a mark. (In Miller code a bit says whether the
+                // level changes in front of the next one: every bit is written again.)
+                Some(b) if r.code != Code::Miller && row.bits.get(i) == Some(&Some(*b)) => copy(&mut out, begins(row.first + i)..(begins(row.first + i) + size).min(ticks.len())),
                 Some(b) => {
                     let (b, before) = (raw(*b), out.level());
                     let halves = match r.code {
                         Code::Manchester => [b, !b],
                         Code::Differential => [!before, before == b],
+                        // A change in the middle of a 1, and in front of a 0 behind a 0.
+                        Code::Miller => {
+                            let first = before != (!b && i > 0 && bits[i - 1].map(raw) == Some(false));
+                            [first, first != b]
+                        }
                         _ => [b, b],
                     };
                     halves[..size].iter().for_each(|h| out.push(*h, r.clock_us));
@@ -1134,7 +1158,7 @@ impl Fit {
     /// Whether to look no further. Most signals that are not in a Manchester code break it at every fifth bit; the
     /// other codes nearly anything fits.
     fn settles(&self, code: Code) -> bool {
-        self.holds(if matches!(code, Code::Manchester | Code::Differential) { 0.08 } else { 0.03 })
+        self.holds(if matches!(code, Code::Manchester | Code::Differential | Code::Miller) { 0.08 } else { 0.03 })
     }
 }
 
@@ -1430,6 +1454,65 @@ mod tests {
             assert_eq!(same.len(), b.pulses.len());
             assert!(same.iter().zip(&b.pulses).all(|(a, b)| a.duration_us.abs_diff(b.duration_us) <= 70), "{r:?}");
         }
+    }
+
+    /// Miller: the level changes in the middle of a 1, and between two 0s; half a bit a tick.
+    fn miller_halves(bits: &[bool]) -> Vec<bool> {
+        let (mut level, mut out) = (true, Vec::new());
+        for (i, &b) in bits.iter().enumerate() {
+            if i > 0 && !b && !bits[i - 1] {
+                level = !level;
+            }
+            out.push(level);
+            if b {
+                level = !level;
+            }
+            out.push(level);
+        }
+        out
+    }
+
+    /// Miller code behind a wake-up of 0s: read as Miller where the protocol says so, the decoder's bits found in it, and
+    /// written again as it is or with other bits, read as it was written. Unhinted, nothing takes it for Miller code.
+    #[test]
+    fn miller_after_a_wake_up() {
+        for skew in [0, 45, -60] {
+            let mut all = Vec::new();
+            for (press, data) in DATA.iter().enumerate() {
+                for _ in 0..2 {
+                    let sent = [vec![false; 12], vec![true, false, true], bits(*data, 48)].concat();
+                    all.push(Burst { pulses: wire(&[(&miller_halves(&sent), 0)], 400, skew), press });
+                }
+            }
+            let hint = Code::of(ModulationType::Miller);
+            let r = guess_as(&all, hint, Some((400.0, f64::from(skew))), &bits(DATA[1], 48)).unwrap();
+            assert_eq!((r.code, r.flip), (Code::Miller, false), "{r:?}");
+            let table = read(&all, &r);
+            for (b, row) in all.iter().zip(&table.rows) {
+                let got: Vec<bool> = row.bits.iter().map(|b| b.unwrap_or(false)).collect();
+                assert!(got.windows(51).any(|w| w[..3] == [true, false, true] && w[3..] == bits(DATA[b.press], 48)), "{skew}: {:?}", row.bits);
+            }
+            assert!(judge(&all, &r, &table).is_good(), "{skew}");
+            written_is_read(&all, &r);
+            assert_ne!(guess(&all, None, Some((400.0, f64::from(skew)))).map(|r| r.code), Some(Code::Miller));
+        }
+    }
+
+    /// Honda V6's frame as its encoder sends it reads on the bench as its decoder has it, both copies of its block.
+    #[test]
+    fn a_honda_v6_frame_on_the_bench() {
+        let block = 0x9E37_79B9_7F4A_7C15u64;
+        let registry = crate::protocols::ProtocolRegistry::new();
+        let sent = registry.get("Honda V6").unwrap().encode(&crate::protocols::DecodedSignal::new(block, 64), 0).unwrap();
+        let pulses: Vec<StoredLevelDuration> = sent.iter().skip_while(|p| !p.level).map(|p| StoredLevelDuration { level: p.level, duration_us: p.duration_us }).collect();
+        let all = [Burst { pulses, press: 0 }];
+        let r = guess_as(&all, Code::of(ModulationType::Miller), Some((400.0, 0.0)), &bits(block, 64)).unwrap();
+        assert_eq!(r.code, Code::Miller);
+        // The row is what follows the last sync: `0 0 0 1 0 1` and the block. The first copy stands in front of it.
+        let row: Vec<bool> = read(&all, &r).rows[0].bits.iter().map(|b| b.unwrap_or(false)).collect();
+        assert_eq!(row[..70], [bits(0b000101, 6), bits(block, 64)].concat()[..]);
+        let every: Vec<bool> = whole(&all[0].pulses, &r).iter().map(|b| b.0.unwrap_or(false)).collect();
+        assert_eq!(every.windows(64).filter(|w| *w == bits(block, 64)).count(), 2, "both copies of the block");
     }
 
     #[test]

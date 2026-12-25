@@ -89,6 +89,7 @@ pub fn read(
         Coding::Manchester => manchester(pulses, start_us, timing, false),
         Coding::DifferentialManchester => manchester(pulses, start_us, timing, true),
         Coding::Pwm => pwm(pulses, start_us, timing),
+        Coding::Miller => miller(pulses, start_us, timing),
         _ => Vec::new(),
     };
     let needles = needles(signal);
@@ -263,6 +264,83 @@ fn split(halves: &[(bool, u64, u64)], differential: bool, out: &mut Vec<Vec<Symb
             out.push(run);
         }
     }
+}
+
+/// Miller (delay modulation), a bit cell of `te_short`: a 1 has a transition in the middle of its cell, a 0 none, and two 0s
+/// in a row have one between them. Only the transitions count, not the levels: the time between two is one, one and a half or
+/// two cells, and half a cell where a 1 leads up to a sync on the cell boundary. Every run of whole cells, in both phases.
+fn miller(pulses: &[LevelDuration], start_us: u64, timing: &ProtocolTiming) -> Vec<Vec<Symbol>> {
+    let half = f64::from(timing.te_short) / 2.0;
+    if half < 1.0 {
+        return Vec::new();
+    }
+    // Each pulse as half cells, 0 where it is none of 1..=4.
+    let halves = |p: &LevelDuration| {
+        let n = (f64::from(p.duration_us) / half).round();
+        if (1.0..=4.0).contains(&n) && (f64::from(p.duration_us) - n * half).abs() <= 0.43 * half { n as usize } else { 0 }
+    };
+    let mut out = Vec::new();
+    // The runs of pulses that are all half cells, each with the times its transitions lie at.
+    let mut at = start_us;
+    let mut runs: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
+    for p in pulses {
+        let n = halves(p);
+        let run = runs.last_mut().expect("one run at least");
+        if n == 0 {
+            if !run.is_empty() {
+                runs.push(Vec::new());
+            }
+        } else {
+            // A transition at the run's first pulse's start, and one at each end.
+            if run.is_empty() {
+                run.push((0, at));
+            }
+            let last = run.last().map_or(0, |r| r.0);
+            run.push((last + n, at + u64::from(p.duration_us)));
+        }
+        at += u64::from(p.duration_us);
+    }
+    for run in runs.iter().filter(|r| r.len() > MIN_RUN) {
+        for phase in 0..2 {
+            // The cell boundaries are on the half cells of this parity; a transition on the others is a 1.
+            let mid = |h: usize| (h + phase) % 2 == 1;
+            let time = |h: usize| {
+                // Between the two transitions around it, in proportion.
+                let k = run.partition_point(|r| r.0 <= h).clamp(1, run.len() - 1);
+                let ((h0, t0), (h1, t1)) = (run[k - 1], run[k]);
+                t0 + ((t1 - t0) as f64 * (h - h0) as f64 / (h1 - h0) as f64) as u64
+            };
+            let first_cell = (run[0].0 + phase).div_ceil(2) * 2 - phase;
+            let end = run[run.len() - 1].0;
+            let mut cells: Vec<Symbol> = Vec::new();
+            let mut flush = |cells: &mut Vec<Symbol>| {
+                if cells.len() >= MIN_RUN {
+                    out.push(std::mem::take(cells));
+                }
+                cells.clear();
+            };
+            let mut j = 0;
+            let mut cell = first_cell;
+            while cell + 2 <= end {
+                while j < run.len() && run[j].0 < cell {
+                    j += 1;
+                }
+                let on_mid = run[j..].iter().take_while(|r| r.0 <= cell + 1).any(|r| r.0 == cell + 1 && mid(r.0));
+                let bit = on_mid;
+                // On the boundary in front of this cell: only between two 0s.
+                let on_edge = run[j..].first().is_some_and(|r| r.0 == cell) && cell > first_cell;
+                let broken = on_edge && (bit || cells.last().is_some_and(|s| s.bit))
+                    || !on_edge && cell > first_cell && !bit && cells.last().is_some_and(|s| !s.bit);
+                if broken {
+                    flush(&mut cells);
+                }
+                cells.push(Symbol { start_us: time(cell), end_us: time(cell + 2), bit });
+                cell += 2;
+            }
+            flush(&mut cells);
+        }
+    }
+    out
 }
 
 /// PWM: a bit is a pulse and the pause beside it. In most remotes one is long and the other short, and
@@ -511,6 +589,35 @@ mod tests {
         assert!(!line.matched);
         assert_eq!(line.frame().len() + line.first, line.symbols.len());
         assert!(read(&[], 0, Coding::Manchester, &TIMING, &signal(1, 64)).is_none());
+    }
+
+    /// Miller: Honda V6's frame as its encoder sends it, in either polarity and with uneven widths, holds the decoder's 64
+    /// bits, one cell of 800 µs each; the run is the second block, the one the decoder reports on.
+    #[test]
+    fn miller_bits_are_the_decoders() {
+        let honda = crate::protocols::ProtocolRegistry::new().get("Honda V6").map(|d| (d.timing(), d.encode(&signal(0xC3A5_0F96_17E8_2B4D, 64), 0)));
+        let Some((timing, Some(pulses))) = honda else { panic!("Honda V6 sends its block") };
+        for (flip, wobble) in [(false, 0i32), (true, 0), (false, 120), (true, -120)] {
+            let on_air: Vec<LevelDuration> = pulses
+                .iter()
+                .enumerate()
+                .map(|(i, p)| LevelDuration::new(p.level != flip, (p.duration_us as i32 + if i % 3 == 0 { wobble } else { -wobble / 2 }).max(1) as u32))
+                .collect();
+            let line = read(&on_air, 0, Coding::Miller, &timing, &signal(0xC3A5_0F96_17E8_2B4D, 64)).unwrap();
+            assert!(line.matched, "flip {flip} wobble {wobble}");
+            assert_eq!(line.bytes().iter().map(|b| b.value).collect::<Vec<_>>(), 0xC3A5_0F96_17E8_2B4Du64.to_be_bytes());
+            let f = line.frame();
+            assert!(f.windows(2).all(|w| w[0].end_us == w[1].start_us), "the cells follow one another");
+            assert!(f.iter().all(|s| (s.end_us - s.start_us).abs_diff(800) < 200), "{f:?}");
+            // The `1 0 1` start is in front of it, and zeros before that.
+            let before: Vec<bool> = line.symbols[..line.first].iter().rev().take(5).map(|s| s.bit).collect();
+            assert_eq!(before, [true, false, true, false, false]);
+        }
+        // The two 0s of `0 0` with no transition between them, or a transition between `1` and `0`, end a run.
+        let cells = |w: &[u32]| miller(&w.iter().enumerate().map(|(i, &d)| LevelDuration::new(i % 2 == 0, d)).collect::<Vec<_>>(), 0, &timing);
+        let zeros = [800u32; 12];
+        assert_eq!(cells(&zeros).iter().map(Vec::len).max(), Some(12), "a transition between every two 0s");
+        assert!(cells(&[800, 800, 800, 800, 800, 2400, 800, 800, 800, 800, 800]).iter().all(|r| r.len() < MIN_RUN + 2));
     }
 
     /// A wake-up that is longer than the frame, with a pause between them, is not taken for it.
