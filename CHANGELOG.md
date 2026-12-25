@@ -3,6 +3,10 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [2.3.0] - 2026-12-25
+
+Nothing in the decoders or the radios changed since 2.2.0: KAT, KAT-GUI, KAT Mobile and kat-core keep one version number, and KAT-GUI 2.3.0 is out.
+
 ## [2.2.0] - 2026-12-24
 
 Copies that read alike say whether a press came in whole, PSA no longer reads Kia V0 presses as Peugeot ones, and Miller
