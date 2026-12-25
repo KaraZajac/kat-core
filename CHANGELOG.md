@@ -3,7 +3,9 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
-## [Unreleased]
+## [2.1.0] - 2026-12-24
+
+Subaru V2 is read from recordings with an FSK preset too, with its button. Everything else is as in 2.0.1.
 
 ### Added
 

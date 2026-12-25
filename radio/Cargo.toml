@@ -1,6 +1,6 @@
 [package]
 name = "kat-radio"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.95"
 description = "The radios of KAT, the Keyfob Analysis Toolkit: HackRF, RTL-SDR, Flipper Zero and SoapySDR, heard through kat-core's receive pipeline"
