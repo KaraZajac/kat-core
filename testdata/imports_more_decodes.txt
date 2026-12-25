@@ -481,10 +481,10 @@ stellantis-us/more/pt_300xlck.sub | 433889000 | Chrysler V0 | x308 | 308 distinc
 stellantis-us/more/pt_300xunl.sub | 433889000 | Chrysler V0 | x28 | 28 distinct | fnv=D23A7A42F7657F86
 stellantis-us/more/pt_lck100.sub | 433889000 | Chrysler V0 | x105 | 105 distinct | fnv=8AA16A942AEA2E10
 stellantis-us/more/pt_lck250.sub | 433889000 | Chrysler V0 | x271 | 271 distinct | fnv=CFB1D1E64EFE985D
-subaru/more/subaru_geetee.sub | 433920000 | Subaru V2 | x12 | 12 distinct | fnv=83E2BB8E27D7B9B2
-subaru/more/subaru_gt_sti.sub | 433920000 | Subaru V2 | x4 | 4 distinct | fnv=585BFE2AD123340E
+subaru/more/subaru_geetee.sub | 433920000 | Subaru V2 | x12 | 12 distinct | fnv=019E3DFA89DC9B80
+subaru/more/subaru_gt_sti.sub | 433920000 | Subaru V2 | x4 | 4 distinct | fnv=4A2C14627421C8EA
 subaru/more/subaru_impreza_full_fob.sub | 433920000 | key | Subaru | data=E1CB715EFDC30287/64 sn=CB715E btn=1 cnt=C910 crc=0 tx=1
-subaru/more/subaru_liberty_gt.sub | 433920000 | Subaru V2 | x6 | 6 distinct | fnv=80F298D8BAA9F413
+subaru/more/subaru_liberty_gt.sub | 433920000 | Subaru V2 | x6 | 6 distinct | fnv=5351FCA39DE36D39
 suzuki/more/suzuki_ts002_held_unlock_x5_lock_x5.sub | 433910000 | Suzuki TS002 | x334 | 20 distinct | fnv=F9AB43B276C8D098
 suzuki/more/suzuki_ts002_lock_x105.sub | 433910000 | Suzuki TS002 | x420 | 105 distinct | fnv=C133A4BDCA6A77E1
 suzuki/more/suzuki_ts002_unlock_x105.sub | 433910000 | Suzuki TS002 | x420 | 105 distinct | fnv=3C2716FDF03814C5

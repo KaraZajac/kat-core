@@ -3,6 +3,25 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **Subaru V2: the button is read.** Byte 3 of the plain frame is the command in clear (`0x81` Lock, `0x83` Unlock,
+  `0x87` Trunk, confirmed on the owner's labelled 2016 BRZ presses and read the same way on the Australian key), so KAT
+  now shows Lock / Unlock / Trunk for these frames instead of nothing. The counter stays unread: it is inside the
+  frame's encrypted 64-bit rolling payload, which has a cipher-like press-to-press avalanche and no plaintext counter
+  ([subaru_v2.md](https://github.com/KaraZajac/KAT/blob/main/docs/subaru_v2.md#validation)).
+
+### Fixed
+
+- **Subaru V2: a recording made with an FSK preset is read.** A 2016 Subaru BRZ key (North America) sends Subaru V2's
+  frames at 314.35 MHz with 2-FSK, but the protocol was listed for on-off keying only (the Australian key's 433.92 MHz),
+  so the preset gate a Flipper `.sub` goes through kept such a file from it: a recording saved by KAT-GUI read nothing in
+  KAT, KAT Mobile or KAT-GUI itself, although KAT-GUI had read it live. Subaru V2 is listed for both now, with the
+  presets AM650 and FM476. A live press received over FSK without a preset is replayed with FSK too, as it was heard,
+  where it went out with on-off keying. The library's recordings decode as before.
+
 ## [2.0.1] - 2026-12-24
 
 A key search no longer takes hours on a GPU that is slower than the CPU beside it. The decoders, encoders and radios are

@@ -1,12 +1,13 @@
-//! Subaru V2 protocol decoder (decode-only): an Australian Subaru remote-head key, 433.92 MHz. Not in
-//! ProtoPirate, Flipper-ARF or doctor-firmware; FoxFW v2.1.1 reads the same remote as "Subaru Liberty
-//! GT", from the plain Manchester bits (`docs/subaru_v2.md`). Distinct from both [super::subaru] (the
-//! 800/1600µs PWM remote) and [super::subaru_v1] (the US 315 MHz 122µs plaintext-counter key). Worked
-//! out from a tester's recordings of one key (three files, 22 presses).
+//! Subaru V2 protocol decoder (decode-only): Subaru keys on 433.92 MHz with on-off keying (an Australian
+//! remote-head key) and on 314.35 MHz with 2-FSK (a 2016 BRZ key, North America). Not in ProtoPirate,
+//! Flipper-ARF or doctor-firmware; FoxFW v2.1.1 reads the Australian remote as "Subaru Liberty GT", from
+//! the plain Manchester bits (`docs/subaru_v2.md`). Distinct from both [super::subaru] (the 800/1600µs
+//! PWM remote) and [super::subaru_v1] (the US 315 MHz 122µs plaintext-counter key). Worked out from a
+//! tester's recordings of one key (three files, 22 presses); a second key, the BRZ's, has another ID.
 //!
 //! # Air format
 //!
-//! OOK, **differential Manchester** with a 700µs half-bit (1400µs bit): a long preamble of
+//! OOK or 2-FSK, **differential Manchester** with a 700µs half-bit (1400µs bit): a long preamble of
 //! alternating 700µs pulses, then the frame repeats several times while the button is held. The
 //! wire bit is recovered as a plain Manchester bit (`HL` = 1, `LH` = 0 in half-bit order) and then
 //! differentially decoded (`data[i] = plain[i] XOR plain[i-1]`), which is where the key ID sits
@@ -21,8 +22,13 @@
 //! * `b9..b13`: the **32-bit key ID** (`serial`) — constant across every press of one key.
 //! * `b13..b16`: a varying trailer (part of the rolling code or a MAC over it).
 //!
-//! KAT reports the ID and the raw 16-byte frame; `button` and `counter` are not recovered (they are
-//! inside the encrypted payload). **Decode-only**: there is no plaintext counter to advance and no
+//! KAT reports the ID, the raw 16-byte frame and the **button**, which is sent in clear: byte 3 of
+//! the plain (pre-differential) frame is `0x81` Lock, `0x83` Unlock, `0x87` Trunk ([`plain_button`]
+//! reads it from the Manchester bits, since the differential frame hides it). The **counter** stays
+//! unread — it is inside the encrypted 64-bit rolling payload (bytes 4-8 and 13-15 of the plain
+//! frame), which has no plaintext counter and a cipher-like press-to-press avalanche (~29 of 64
+//! bits), so a recovered counter would need the key's cipher broken. **Decode-only**: no counter to
+//! advance and no
 //! encoder, so KAT identifies and replays these but does not synthesise new codes. `crc_valid` is
 //! false (`NO_CHECKSUM`): emission is gated on the framing (preamble, the differential-Manchester
 //! clean 128-bit period and the twin sync runs 128 bits apart), which is specific enough that the
@@ -40,13 +46,27 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     aliases: &[],
     name_prefix: None,
     encoding: Coding::DifferentialManchester,
-    rf: Rf::AM,
+    // On-off keying at 433.92 MHz (the Australian key), 2-FSK at 314.35 MHz (the BRZ key): a file
+    // recorded with an FSK preset is read too.
+    rf: Rf::Both,
     encryption: "Rolling Code (encrypted)",
     make: "Subaru",
     category: Category::Vehicle,
-    buttons: None,
-    presets: &[&AM650],
+    buttons: Some(native_buttons),
+    presets: &[&AM650, &FM476],
 };
+
+/// Byte 3 of the plain frame is the button in clear (the owner's labelled 2016 BRZ presses): `0x81`
+/// Lock, `0x83` Unlock, `0x87` Trunk. Panic is not recorded, and any other value is not a confirmed
+/// button, so it is left unnamed.
+fn native_buttons(_name: &str, code: u8) -> Option<&'static str> {
+    match code {
+        0x81 => Some("Lock"),
+        0x83 => Some("Unlock"),
+        0x87 => Some("Trunk"),
+        _ => None,
+    }
+}
 
 const HALF_US: u32 = 700;
 /// A pulse is one half-bit up to this, two up to [DOUBLE_MAX]; outside is a burst boundary.
@@ -141,14 +161,38 @@ impl SubaruV2Decoder {
         Some(bytes)
     }
 
-    /// A decoded frame: the 32-bit key ID and the opaque 16-byte payload.
-    fn frame(bytes: [u8; FRAME_BYTES]) -> DecodedSignal {
+    /// The button, read from the **plain** frame: byte 3 is sent in clear (`0x81` Lock, `0x83`
+    /// Unlock, `0x87` Trunk), though the counter beside it is encrypted. The differential frame the
+    /// decoder reports hides it, so this reads the Manchester bits directly, anchored on the plain
+    /// sync zeros (byte 0) that recur one period on. `None` unless a clean frame gives a confirmed
+    /// button code, so a misread frame never reports a wrong button.
+    fn plain_button(&self) -> Option<u8> {
+        const BUTTONS: [u8; 3] = [0x81, 0x83, 0x87];
+        let plain = (0..2).find_map(|p| self.manchester(p))?;
+        let runs = Self::sync_runs(&plain);
+        let starts: std::collections::BTreeSet<usize> = runs.iter().map(|&(s, _)| s).collect();
+        // Vote over every repeat of the frame in the burst: a repeat whose sync merged with the
+        // previous frame's trailing zeros reads a shifted byte 3 that is not a button, and is
+        // skipped, so the repeats that aligned carry it. Only a confirmed code is ever returned.
+        let mut votes = [0usize; 3];
+        for &(s, _) in runs.iter().filter(|&&(s, _)| s + FRAME_BITS <= plain.len() && starts.contains(&(s + FRAME_BITS))) {
+            let byte3 = (0..8).fold(0u8, |a, k| (a << 1) | u8::from(plain[s + 24 + k]));
+            if let Some(i) = BUTTONS.iter().position(|&b| b == byte3) {
+                votes[i] += 1;
+            }
+        }
+        let (i, &n) = votes.iter().enumerate().max_by_key(|&(_, &n)| n)?;
+        (n > 0).then_some(BUTTONS[i])
+    }
+
+    /// A decoded frame: the 32-bit key ID, the plaintext button, and the opaque 16-byte payload.
+    fn frame(bytes: [u8; FRAME_BYTES], button: Option<u8>) -> DecodedSignal {
         let serial = u32::from_be_bytes([bytes[ID_OFFSET], bytes[ID_OFFSET + 1], bytes[ID_OFFSET + 2], bytes[ID_OFFSET + 3]]);
         let data = bytes[..8].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
         let extra = bytes[8..].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
         DecodedSignal {
             serial: Some(serial),
-            button: None,  // inside the encrypted payload
+            button,        // plain byte 3, in clear
             counter: None, // inside the encrypted payload
             crc_valid: false,
             data,
@@ -162,9 +206,8 @@ impl SubaruV2Decoder {
     /// Decode the accumulated burst, clearing it.
     fn flush_burst(&mut self) -> Option<DecodedSignal> {
         let out = (self.halves.len() >= MIN_HALVES)
-            .then(|| self.frame_bytes())
-            .flatten()
-            .map(Self::frame);
+            .then(|| self.frame_bytes().map(|b| Self::frame(b, self.plain_button())))
+            .flatten();
         self.halves.clear();
         out
     }
@@ -251,6 +294,47 @@ mod tests {
         up.iter().filter_map(|p| d.feed(p.level, p.duration_us)).collect()
     }
 
+    /// Build a burst from a **plain**-domain 16-byte frame (not differential): a preamble of `pre`
+    /// alternating pulses, then `copies` repeats as Manchester half-bits (1 -> HL, 0 -> LH), a gap.
+    /// `frame[0]` must be 0x00 (the sync) and `frame[15]`'s low bit 1, so the sync zero-run starts
+    /// cleanly at byte 0.
+    fn plain_burst(frame: &[u8; FRAME_BYTES], pre: usize, copies: usize) -> Vec<LevelDuration> {
+        let bits: Vec<bool> = (0..FRAME_BITS).map(|k| frame[k / 8] >> (7 - k % 8) & 1 == 1).collect();
+        let mut up = Vec::new();
+        for _ in 0..pre {
+            up.push(LevelDuration::new(true, HALF_US));
+            up.push(LevelDuration::new(false, HALF_US));
+        }
+        for _ in 0..copies {
+            for &bit in &bits {
+                up.push(LevelDuration::new(bit, HALF_US));
+                up.push(LevelDuration::new(!bit, HALF_US));
+            }
+        }
+        up.push(LevelDuration::new(false, 20_000));
+        up
+    }
+
+    /// A plain frame with byte 3 = `btn`: byte 0 sync, the "first-after-change" field in 1-2, the
+    /// ID region's complement forms in 9-12, byte 15's low bit set.
+    fn plain_frame(btn: u8) -> [u8; FRAME_BYTES] {
+        [0x00, 0x7F, 0x7F, btn, 0x5A, 0xC3, 0x3C, 0xA5, 0x96, 0x90, 0xAA, 0x45, 0x51, 0xAB, 0xCD, 0x01]
+    }
+
+    /// The button is read from the plain frame (byte 3 in clear), and named by the metadata.
+    #[test]
+    fn the_button_is_read_from_the_plain_frame() {
+        for (code, name) in [(0x81u8, "Lock"), (0x83, "Unlock"), (0x87, "Trunk")] {
+            let got = decode(&plain_burst(&plain_frame(code), 40, 4));
+            assert_eq!(got.len(), 1, "{name}: {got:?}");
+            assert_eq!(got[0].button, Some(code), "{name}");
+            assert_eq!(native_buttons("Subaru V2", code), Some(name));
+        }
+        // An unconfirmed byte-3 value (or Panic, not recorded) is not reported as a button.
+        assert_eq!(decode(&plain_burst(&plain_frame(0x40), 40, 4))[0].button, None);
+        assert_eq!(native_buttons("Subaru V2", 0x40), None);
+    }
+
     /// A frame (differential domain, run-end anchored): 8 payload bytes b0..b8 (b0's MSB set so the
     /// preceding sync run is exactly 8 zeros), the 32-bit ID at b8..b12, a 3-byte trailer, and
     /// b15 = 0x00 (the next frame's sync run).
@@ -297,6 +381,21 @@ mod tests {
         // Irregular pulse widths never form half-bits.
         let noise: Vec<LevelDuration> = (0..400).map(|i| LevelDuration::new(i % 2 == 0, 90 + (i * 37 % 300) as u32)).collect();
         assert!(decode(&noise).is_empty());
+    }
+
+    /// A key that sends 2-FSK (the BRZ's, at 314.35 MHz) is read from a file recorded with an FSK
+    /// preset as well as from one recorded with on-off keying: the registry's preset gate, which a
+    /// Flipper `.sub` goes through, lets Subaru V2 see both.
+    #[test]
+    fn a_2fsk_recording_is_read_as_well_as_an_ook_one() {
+        use crate::capture::RfModulation;
+        let up = burst(&frame_bytes(0x0A4B_2C7D, PAY_B, [0x3A, 0x5C, 0x96]), 60, 2);
+        for rf in [RfModulation::FM, RfModulation::AM] {
+            let read = super::super::ProtocolRegistry::new().process_signal_stream_rf(&up, 314_350_000, Some(rf));
+            let ours: Vec<_> = read.iter().filter(|(name, ..)| name == "Subaru V2").collect();
+            assert_eq!(ours.len(), 1, "{rf:?}: {:?}", read.iter().map(|(n, ..)| n).collect::<Vec<_>>());
+            assert_eq!(ours[0].1.serial, Some(0x0A4B_2C7D), "{rf:?}");
+        }
     }
 
     /// The tester's recordings (`REFERENCES/testers/2026-11-27_subaru_au`, git-ignored): every
