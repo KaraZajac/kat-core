@@ -28,6 +28,13 @@
 //! (`revers_rb2::is_stream`). A Ford frame would need 40 bits that repeat its first 40 and 42
 //! more of a fixed value.
 //!
+//! **Open: Suzuki V0.** Without a check, this path also reads now and then a Suzuki V0 press, whose
+//! 250/500 µs pulse pairs after a long preamble are Manchester to it: 6 of 200 made-up presses in
+//! `kia_v0`'s test. Nothing found in a genuine EU frame tells them apart (checked on every C-Max
+//! and Amarok recording, 2026-12): a genuine frame may have a half-bit or two after its 104th bit,
+//! its `~raw[6]` is not always one of Ford's codes (`7F`, `7E` and `7C` in the 433.92 MHz C-Max
+//! recordings), and its bits decode without a Manchester error, as the Suzuki presses' do.
+//!
 //! **US path** (`ford_v3_cell_feed/cell_process/cell_decode`, te_delta=120µs): every short pulse
 //! appends one half-bit cell of its level, every long pulse two (capacity 320 cells, extra cells
 //! dropped). Any other pulse ends the burst: with ≥200 cells the burst is decoded from its first

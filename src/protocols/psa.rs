@@ -98,6 +98,12 @@
 //!   end pulse at all: a fob that ends a frame without one, or with one of another length, reaches
 //!   KAT through that machine (since 1.8.5; such a frame must decrypt, see [`PsaDecoder`]). Its
 //!   current file takes any HIGH of 3.2 half-bits or more, with no upper limit.
+//! - Manchester that goes on after the 80th bit: doctor-firmware's first machine completes a frame at
+//!   that bit whatever follows. KAT drops such a frame when Manchester half-bits go on after it
+//!   (since 2.2.0): those were not 80 bits. Kia V0's pulses are 250 and 500 µs too, and up to 2.1.0
+//!   6 of 400 made-up Kia V0 presses were also read as PSA frames that passed the four-bit XOR
+//!   checksum, with a serial, a button and a counter. A frame that ends, with an end pulse of any
+//!   length or none, is read as before.
 //! - BF2's CRC-16: the references differ in the byte order and in the comparison. ProtoPirate (and
 //!   Flipper-ARF's copy) feeds [b2, b4, b3, b5, b6, b7], doctor-firmware and FoxFW [b2, b3, b4, b5,
 //!   b6, b7]; PP/doctor compare with `dec_v1 & 0xFFFF`, ARF/FoxFW with
@@ -1954,8 +1960,17 @@ pub struct PsaDecoder {
     /// before; one it reads alone must decrypt, like the other added machines' frames.
     adaptive: AdaptiveMachine,
     /// A 250/500 µs frame the doctor machine completed at its 80th bit, waiting for ProtoPirate's
-    /// end pulse: the first HIGH after it (or a LOW too long to be the last half-bit) decides.
-    doctor_pending: Option<RawFrame>,
+    /// end pulse; `true` once a HIGH of a half-bit or two followed it. A HIGH longer than that is an
+    /// end pulse, and a LOW too long to be the last half-bit is the silence behind the frame: either
+    /// ends a frame of 80 bits, which must decrypt. A HIGH of a half-bit or two is the 80th bit's last
+    /// half (with a short end pulse merged into it), or the frame going on: the LOW after it says
+    /// which. A LOW of a half-bit or two there is Manchester going on, and the frame is dropped: it
+    /// was the first 80 bits of a longer one, a press cut off by the next one's preamble, or another
+    /// protocol's pulses read as Manchester. ProtoPirate's machines, which hold the same bits waiting
+    /// for an end pulse, start again: they would take the next press's end pulse for theirs.
+    /// Kia V0's are 250 and 500 µs too, and 6 of 400 of its presses passed the XOR checksum, which
+    /// has four bits (module doc, Deviations).
+    doctor_pending: Option<(RawFrame, bool)>,
     /// KAT's additions to the C decoders: the doctor machine, the brute force on a fast-path miss
     /// and the fast-path decrypt gate. Always on; the C-oracle test driver turns them off to
     /// compare 1:1 with ProtoPirate's and ARF's C.
@@ -2049,7 +2064,7 @@ impl ProtocolDecoder for PsaDecoder {
     /// will not come, so doctor's rule alone read the frame (doctor-firmware reports it on its 80th
     /// bit), and it must decrypt like an AM-path frame.
     fn flush(&mut self) -> Option<DecodedSignal> {
-        let pending = self.doctor_pending.take()?;
+        let (pending, _) = self.doctor_pending.take()?;
         let out = self.emit(RawFrame { am: true, ..pending });
         self.reset();
         out
@@ -2075,17 +2090,25 @@ impl ProtocolDecoder for PsaDecoder {
             // reported as before; otherwise doctor's rule alone read it, and it must decrypt.
             if frame.is_some() {
                 self.doctor_pending = None;
-            } else if let Some(pending) = self.doctor_pending.take() {
-                if level || duration > DOCTOR_PENDING_LOW_US {
-                    frame = Some(RawFrame { am: true, ..pending });
-                } else {
-                    self.doctor_pending = Some(pending);
+            } else if let Some((pending, after_high)) = self.doctor_pending.take() {
+                // The pulses after the 80th bit decide ([PsaDecoder::doctor_pending]).
+                let halves = duration < TE_LONG + TOLERANCE_100;
+                match (level, after_high) {
+                    (true, false) if halves => self.doctor_pending = Some((pending, true)),
+                    (false, false) if duration <= DOCTOR_PENDING_LOW_US => self.doctor_pending = Some((pending, false)),
+                    // Manchester goes on: these were not 80 bits. ProtoPirate's machines hold the same bits, waiting for
+                    // their end pulse, and would take the next press's for it: they let them go too.
+                    (false, true) if halves => {
+                        self.pp = Machine::new(Flavor::ProtoPirate);
+                        self.wide = Machine::wide_sync();
+                    }
+                    _ => frame = Some(RawFrame { am: true, ..pending }),
                 }
             }
             match doctor {
                 // 125/250 µs path: no ProtoPirate counterpart (its States 3/4 never complete).
                 Some(f) if f.am => frame = frame.or(Some(f)),
-                Some(f) => self.doctor_pending = Some(f),
+                Some(f) => self.doctor_pending = Some((f, false)),
                 None => {}
             }
         }
@@ -3220,7 +3243,9 @@ mod tests {
     /// with 61 of its preamble's LOWs. ProtoPirate's machine and doctor-firmware's earlier one want
     /// 71 and 70, so up to v1.12.0 KAT listed five presses; doctor-firmware's current machine reads
     /// the sixth (as its C does), and the key search confirms it: the same fob, the counter two on
-    /// from the fifth press's.
+    /// from the fifth press's. Between the fifth and the sixth is a damaged press, cut off by the
+    /// sixth's preamble: up to 2.1.0 it was listed unchecked (key2 all ones, the preamble read as
+    /// bits) for the key search to drop; as Manchester goes on past its 80th bit, it is not a frame.
     #[test]
     fn peugeot_307_sixth_press_is_read_by_the_adaptive_machine() {
         let path = Path::new("IMPORTS/psa/peugeot_307_open.sub");
@@ -3237,13 +3262,11 @@ mod tests {
         assert!(!without.iter().any(|f| f.1 == 0xFF5A_2D95_18BC_2522), "a TEA frame only the adaptive machine reads waits for autobf");
         reg.set_auto_key_search(true);
         let with = psa(reg.process_signal_stream(&pairs, freq));
-        // The frame before it is the damaged press between the fifth and the sixth (key2 all ones):
-        // listed unchecked as before, and dropped by the key search, which finds no key for it.
-        assert_eq!(with.len(), 7, "{with:X?}");
+        assert_eq!(with.len(), 6, "{with:X?}");
         assert!(with[..5].iter().all(|f| f.0 == "PSA"), "{with:X?}");
-        assert_eq!(with[5], (UNCHECKED_NAME.to_string(), 0xFF5A_7C3F_9F96_0FFF, Some(0xFFFF)));
-        assert_eq!(with[6], (UNCHECKED_NAME.to_string(), 0xFF5A_2D95_18BC_2522, Some(0xF28A)));
-        let BruteForceOutcome::Found(hit) = recover_key(with[6].1, 0xF28A, &BruteForceControl::default()) else {
+        assert!(!with.iter().chain(&without).any(|f| f.1 == 0xFF5A_7C3F_9F96_0FFF), "the damaged press is no frame");
+        assert_eq!(with[5], (UNCHECKED_NAME.to_string(), 0xFF5A_2D95_18BC_2522, Some(0xF28A)));
+        let BruteForceOutcome::Found(hit) = recover_key(with[5].1, 0xF28A, &BruteForceControl::default()) else {
             panic!("no key for the sixth press");
         };
         assert_eq!((hit.range, hit.fields.serial, hit.fields.button, hit.fields.counter & 0xFFFF), (1, 0x02F0AB, 1, 0xD38C));

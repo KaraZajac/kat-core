@@ -1495,4 +1495,51 @@ mod tests {
         // 300 clean pairs before the sync: two of the Civic files, both Xhorse files); their frames match.
         assert_eq!((pairs, trunk, shapes), (760, 10, 725), "next presses, trunk presses, shapes found");
     }
+
+    /// Made-up presses of the four remotes this decoder reads (Kia, Suzuki, Honda and Mitsubishi V0), as a receiver hands
+    /// them over (a little uneven), are read as what they are and as nothing else. Up to 2.1.0 PSA's doctor-firmware machine
+    /// read 6 of 400 Kia V0 presses as Peugeot frames: their 250 and 500 µs pulses are Manchester to it, it completes a frame
+    /// at its 80th bit, and a checksum of four bits passes one time in sixteen. Two others are known and stay: a Mitsubishi
+    /// press's first copy is a Kia V0 frame (module doc), and Ford V3's EU frame, which has no check, also reads a few Suzuki
+    /// V0 presses (6 of 200 here; its module doc).
+    #[test]
+    fn kia_v0_is_read_as_nothing_else() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let mut others: Vec<String> = Vec::new();
+        for i in 0..800 {
+            // Each with its own buttons: Lock, Unlock, Trunk and Panic (Honda's Trunk and Panic are one short press).
+            let (ty, buttons) = [
+                (KiaV0Type::Kia, [1u8, 2, 3, 4]),
+                (KiaV0Type::Suzuki, [3, 4, 2, 1]),
+                (KiaV0Type::Honda, [3, 4, 5, 5]),
+                (KiaV0Type::Mitsubishi, [1, 2, 3, 4]),
+            ][i / 200];
+            let (serial, button, counter) = (next() >> 4 & 0x0FFF_FFFF, buttons[i % 4], (next() >> 8) as u16);
+            let key = match ty {
+                // As a Honda remote sends it, with its check (the C's frame has another).
+                KiaV0Type::Honda => HondaFrame { counter, id: serial & 0xFF_FFFF, five: 5, button, check: HondaFrame::check_of(counter, button) }.key(),
+                _ => build_frame(ty, serial, button, counter),
+            };
+            let mut pulses = vec![LevelDuration::new(false, 300_000)];
+            for p in build_upload(ty, key) {
+                let us = i64::from(p.duration_us) + if p.level { 21 } else { -21 } + i64::from(next() >> 27) - 16;
+                pulses.push(LevelDuration::new(p.level, us.max(40) as u32));
+            }
+            pulses.push(LevelDuration::new(false, 900_000));
+            let read = crate::protocols::ProtocolRegistry::new().process_signal_stream_rf(&pulses, 433_920_000, Some(crate::capture::RfModulation::AM));
+            let own = ty.display_name();
+            assert!(read.iter().any(|(name, s, _)| name == own && s.counter.is_some()), "press {i} ({own}) is not read");
+            let known = |name: &str| match ty {
+                KiaV0Type::Mitsubishi => name == "Kia V0",
+                KiaV0Type::Suzuki => name == "Ford V3",
+                _ => false,
+            };
+            others.extend(read.iter().filter(|(name, ..)| name != own && !known(name)).map(|(name, s, _)| format!("press {i} ({own}): {name} {:016X}", s.data)));
+        }
+        assert!(others.is_empty(), "{others:#?}");
+    }
 }

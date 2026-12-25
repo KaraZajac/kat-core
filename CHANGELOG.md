@@ -15,6 +15,21 @@ All notable changes to kat-core are documented here. What changed before it was 
   preamble before it, and the last, whose final half-bit a recording merges into the silence behind it. What is decoded does
   not change.
 
+### Fixed
+
+- **PSA no longer reads other remotes' presses as Peugeot ones.** Its doctor-firmware machine completes a frame at the 80th
+  bit, whatever follows. 6 of 400 made-up Kia V0 presses were read so, and passed the four-bit XOR checksum, with a serial,
+  a button and a counter of their own. A frame whose Manchester half-bits go on after the 80th bit is dropped now: those
+  were not 80 bits. ProtoPirate's machines, which held the same bits waiting for an end pulse, start again with it, so that
+  they do not take the next press's end pulse for theirs. In the library a damaged press of a Peugeot 307, cut off by the
+  next press's preamble, is no longer listed. A frame that ends, with an end pulse of any length or none, is read as before.
+  A test sends 800 made-up Kia, Suzuki, Honda and Mitsubishi V0 presses through every decoder.
+
+### Known issues
+
+- Ford V3's EU frame has no check, and also reads a few Suzuki V0 presses (6 of 200 made-up ones). Nothing found in a
+  genuine Ford frame tells them apart (Ford V3's module doc).
+
 ## [2.1.0] - 2026-12-24
 
 Subaru V2 is read from recordings with an FSK preset too, with its button. Everything else is as in 2.0.1.

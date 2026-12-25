@@ -1732,7 +1732,6 @@ psa/peugeot_307_open.sub | 433920000 | PSA | data=FF5A46B0A050C1AE/128 extra=10A
 psa/peugeot_307_open.sub | 433920000 | PSA | data=FF5A0FF42B00718E/128 extra=3120 sn=- btn=- cnt=- crc=0 tx=0
 psa/peugeot_307_open.sub | 433920000 | PSA | data=FF5AF5639B459A27/128 extra=7D4E sn=- btn=- cnt=- crc=0 tx=0
 psa/peugeot_307_open.sub | 433920000 | PSA | data=FF5A78138FC3F295/128 extra=4DF9 sn=- btn=- cnt=- crc=0 tx=0
-psa/peugeot_307_open.sub | 433920000 | PSA | data=FF5A7C3F9F960FFF/128 extra=FFFF sn=- btn=- cnt=- crc=0 tx=0
 psa/psa_523_536.sub | 433920000 | PSA | data=6EDAE3B4785F7BC6/128 extra=70F6 sn=99EB25 btn=0 cnt=39B crc=1 tx=1
 psa/psa_523_536.sub | 433920000 | PSA | data=F47A2EA11A4C7CAF/128 extra=2927 sn=- btn=- cnt=- crc=0 tx=0
 psa/psa_536_523.sub | 433920000 | PSA | data=F47A25DEC980F0DE/128 extra=1621 sn=- btn=- cnt=- crc=0 tx=0
