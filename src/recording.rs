@@ -628,6 +628,27 @@ impl Recording {
         })
     }
 
+    /// How many copies of press `i` read as its frame does, of how many were read. Where a frame has no checksum, that is
+    /// what says that a press came in whole: copies that read alike. A decoder that reports a burst once, though the remote
+    /// sent several copies in it, gives them ([`protocols::ProtocolDecoder::copies`]); otherwise each frame of the press is a copy.
+    pub fn copies_alike(&self, i: usize) -> Option<(usize, usize)> {
+        let press = self.presses.get(i)?;
+        let f = self.press_frame(i)?;
+        let decoder = registry().get(&f.protocol);
+        let alike = |s: &DecodedSignal| (s.serial, s.data, s.extra) == (f.signal.serial, f.signal.data, f.signal.extra);
+        let (mut same, mut of) = (0, 0);
+        for &n in &press.frames {
+            let frame = &self.frames[n];
+            let copies = decoder.map_or_else(Vec::new, |d| d.copies(&self.pulses[frame.pulses.clone()]));
+            if copies.is_empty() {
+                (same, of) = (same + usize::from(alike(&frame.signal)), of + 1);
+            } else {
+                (same, of) = (same + copies.iter().filter(|c| alike(c)).count(), of + copies.len());
+            }
+        }
+        Some((same, of))
+    }
+
     /// The frame of press `i`: that of its [`Recording::press_copy`].
     pub fn press_frame(&self, i: usize) -> Option<&Frame> {
         self.frames.get(self.press_copy(i)?)
@@ -1210,6 +1231,8 @@ mod tests {
             let end = start + 3 * 23_360 + 11_840;
             assert!(p.start_us.abs_diff(start) < 1_000 && p.end_us.abs_diff(end) < 1_000, "{p:?} for {start} to {end}");
         }
+        // Each frame is a copy, and they read alike. (CAME's decoder reports a frame once the next copy repeats it.)
+        assert_eq!((r.copies_alike(0), r.copies_alike(1), r.copies_alike(2)), (Some((2, 2)), Some((2, 2)), None));
     }
 
     /// A copy read wrong between two good ones does not split the press.

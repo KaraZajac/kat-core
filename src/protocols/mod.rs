@@ -454,6 +454,14 @@ pub trait ProtocolDecoder: Send + Sync {
         None
     }
 
+    /// The frames of the pulses of one reported frame, one for each copy the remote sent in them. Only a decoder that
+    /// reports a burst once, though its copies follow each other in it without a pause, has it (Subaru V2): for the others
+    /// each copy is a frame of its own, and this is empty. Where a frame has no checksum, copies that read the same are
+    /// what says it came in whole ([`crate::recording::Recording::copies_alike`]).
+    fn copies(&self, _pulses: &[LevelDuration]) -> Vec<DecodedSignal> {
+        Vec::new()
+    }
+
     /// The registered decoder whose frames this decoder also reads. A decode it reports under
     /// that name (`protocol_display_name`) is that decoder's own decode, field for field, so the
     /// registry lists it as one: under the name, and without the display name that carried it

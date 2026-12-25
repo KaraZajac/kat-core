@@ -3,6 +3,18 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **`Recording::copies_alike`**: how many copies of a press read as its frame does, of how many were read. Where a frame has no
+  checksum, copies that read alike are what says that a press came in whole.
+- **`ProtocolDecoder::copies`**: the copies in the pulses of one reported frame, for a decoder that reports a burst once
+  although the remote sent several copies in it; empty for the others, whose copies are frames of their own. Subaru V2 has it:
+  its copies follow each other without a pause and its decoder reports one of them. All are given, also the first, which has the
+  preamble before it, and the last, whose final half-bit a recording merges into the silence behind it. What is decoded does
+  not change.
+
 ## [2.1.0] - 2026-12-24
 
 Subaru V2 is read from recordings with an FSK preset too, with its button. Everything else is as in 2.0.1.

@@ -203,6 +203,58 @@ impl SubaruV2Decoder {
         }
     }
 
+    /// Every copy of the frame in the accumulated burst, to be compared: a copy begins at the end of each sync run that
+    /// recurs one period on or back, as [`Self::frame_bytes`] reads the one it reports. Two more are read here than there.
+    /// The first copy has the preamble before it, not a sync: it begins where that ends, one period before the copy after
+    /// it. And the last one stops short, its last half-bit merged into the silence behind it: its last byte is the sync
+    /// that a copy ends with, which is all zeros, so it is read without it.
+    fn every_copy(&self) -> Vec<DecodedSignal> {
+        if self.halves.len() < MIN_HALVES {
+            return Vec::new();
+        }
+        let Some(plain) = (0..2).find_map(|p| self.manchester(p)) else { return Vec::new() };
+        let d = Self::differential(&plain);
+        let runs = Self::sync_runs(&d);
+        let starts: std::collections::BTreeSet<usize> = runs.iter().map(|&(s, _)| s).collect();
+        let recurs = |s: usize| starts.contains(&(s + FRAME_BITS)) || s.checked_sub(FRAME_BITS).is_some_and(|b| starts.contains(&b));
+        let mut begins: Vec<usize> = runs.iter().filter(|&&(s, _)| recurs(s)).map(|&(_, e)| e).collect();
+        if let Some(&first) = begins.first() {
+            if first > FRAME_BITS && !d[first - FRAME_BITS - 1] && d[first - FRAME_BITS] {
+                begins.insert(0, first - FRAME_BITS);
+            }
+        }
+        let button = self.plain_button();
+        let mut out = Vec::new();
+        for at in begins {
+            // (Without its sync byte at most.)
+            let have = d.len().saturating_sub(at).min(FRAME_BITS);
+            if have < FRAME_BITS - 8 {
+                continue;
+            }
+            let mut bytes = [0u8; FRAME_BYTES];
+            for (k, bit) in d[at..at + have].iter().enumerate() {
+                if *bit {
+                    bytes[k / 8] |= 1 << (7 - k % 8);
+                }
+            }
+            out.push(Self::frame(bytes, button));
+        }
+        out
+    }
+
+    /// Take a pulse into the burst; false: it is no half-bit, and the burst ends with it.
+    fn take(&mut self, level: bool, duration: u32) -> bool {
+        if (HALF_MIN..HALF_MAX).contains(&duration) {
+            self.halves.push(level);
+        } else if (HALF_MAX..DOUBLE_MAX).contains(&duration) {
+            self.halves.push(level);
+            self.halves.push(level);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Decode the accumulated burst, clearing it.
     fn flush_burst(&mut self) -> Option<DecodedSignal> {
         let out = (self.halves.len() >= MIN_HALVES)
@@ -237,17 +289,22 @@ impl ProtocolDecoder for SubaruV2Decoder {
     }
 
     fn feed(&mut self, level: bool, duration: u32) -> Option<DecodedSignal> {
-        if (HALF_MIN..HALF_MAX).contains(&duration) {
-            self.halves.push(level);
-            None
-        } else if (HALF_MAX..DOUBLE_MAX).contains(&duration) {
-            self.halves.push(level);
-            self.halves.push(level);
-            None
-        } else {
-            // A gap or off-timing pulse ends the burst.
-            self.flush_burst()
+        // A gap or off-timing pulse ends the burst.
+        if self.take(level, duration) { None } else { self.flush_burst() }
+    }
+
+    /// Each burst in the pulses is read as `feed` reads it, but every copy in it is given, not the first alone.
+    fn copies(&self, pulses: &[LevelDuration]) -> Vec<DecodedSignal> {
+        let mut d = Self::new();
+        let mut out = Vec::new();
+        for p in pulses {
+            if !d.take(p.level, p.duration_us) {
+                out.extend(d.every_copy());
+                d.halves.clear();
+            }
         }
+        out.extend(d.every_copy());
+        out
     }
 
     fn supports_encoding(&self) -> bool {
@@ -319,6 +376,40 @@ mod tests {
     /// ID region's complement forms in 9-12, byte 15's low bit set.
     fn plain_frame(btn: u8) -> [u8; FRAME_BYTES] {
         [0x00, 0x7F, 0x7F, btn, 0x5A, 0xC3, 0x3C, 0xA5, 0x96, 0x90, 0xAA, 0x45, 0x51, 0xAB, 0xCD, 0x01]
+    }
+
+    /// Every copy of a burst is given, the frame that is reported among them; a copy that came in with a bit turned is
+    /// another one. Also the first, which has the preamble before it, and the last, whose last half-bit a recording merges
+    /// into the silence behind it.
+    #[test]
+    fn every_copy_of_a_burst_is_given() {
+        let bytes = frame_bytes(0x0A4B_2C7D, PAY_B, [0x3A, 0x5C, 0x96]);
+        let up = burst(&bytes, 60, 4);
+        let reported = decode(&up);
+        let copies = SubaruV2Decoder::new().copies(&up);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(copies.len(), 4);
+        assert!(copies.iter().all(|c| c.data == reported[0].data && c.extra == reported[0].extra && c.serial == reported[0].serial));
+        // A bit of the third copy that came in turned: its two half-bits change places (one 700 µs pulse each).
+        let mut damaged = up.clone();
+        let at = 60 * 2 + 2 * (FRAME_BITS * 2) + 2 * 20;
+        damaged.swap(at, at + 1);
+        let copies = SubaruV2Decoder::new().copies(&damaged);
+        let alike: Vec<bool> = copies.iter().map(|c| c.data == reported[0].data && c.extra == reported[0].extra).collect();
+        assert_eq!(alike, [true, true, false, true]);
+        // In a recording, a press has the copies the remote sent in its burst.
+        let rec = |up: &[LevelDuration]| crate::recording::Recording::of_pulses("subaru", up, 314_350_000, Some(crate::capture::RfModulation::FM));
+        let (whole, one_turned) = (rec(&up), rec(&damaged));
+        assert_eq!((whole.presses.len(), whole.copies_alike(0)), (1, Some((4, 4))));
+        assert_eq!((one_turned.presses.len(), one_turned.copies_alike(0)), (1, Some((3, 4))));
+        // A burst whose beginning was not heard has no preamble: its first copy that was heard whole is the first read.
+        let late = rec(&up[60 * 2 + FRAME_BITS..]);
+        assert_eq!(late.copies_alike(0), Some((3, 3)));
+        // Two bursts are read one after the other, and other decoders give none.
+        let mut two = up.clone();
+        two.extend(burst(&frame_bytes(0x0A4B_2C7D, PAY_A, [0x11, 0x22, 0x33]), 60, 3));
+        assert_eq!(SubaruV2Decoder::new().copies(&two).len(), 7);
+        assert!(super::super::ProtocolRegistry::new().get("CAME").is_some_and(|d| d.copies(&up).is_empty()));
     }
 
     /// The button is read from the plain frame (byte 3 in clear), and named by the metadata.
