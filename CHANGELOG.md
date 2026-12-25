@@ -3,7 +3,10 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
-## [Unreleased]
+## [2.2.0] - 2026-12-24
+
+Copies that read alike say whether a press came in whole, PSA no longer reads Kia V0 presses as Peugeot ones, and Miller
+code (Honda V6) is read into bits.
 
 ### Added
 
