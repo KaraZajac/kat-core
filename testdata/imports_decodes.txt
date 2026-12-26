@@ -946,6 +946,9 @@ kia-hyundai/2017_hyundai_elantra_panic.sub | 433920000 | (none)
 kia-hyundai/2018_hyun_santafe_ll_uu_t_p.sub | 433889000 | (none)
 kia-hyundai/2018_hyunai_santa_fe_l2_u2_t2_p2.sub | 433889000 | (none)
 kia-hyundai/2019_genesis_g90_l2_u2_t2_p2.sub | 433920000 | (none)
+kia-hyundai/2019_hyundai_ioniq_l1.sub | 433924000 | Kia Mobis | data=48F3E14E743F54EA/72 extra=23 sn=- btn=1 cnt=8F3E crc=1 tx=0
+kia-hyundai/2019_hyundai_ioniq_t1.sub | 433922000 | Kia Mobis | data=48F3D74239DEF3DB/72 extra=23 sn=- btn=7 cnt=8F3D crc=1 tx=0
+kia-hyundai/2019_hyundai_ioniq_u1.sub | 433924000 | Kia Mobis | data=48F3F242F0C8D301/72 extra=23 sn=- btn=2 cnt=8F3F crc=1 tx=0
 kia-hyundai/2023_kia_sorento_l2_ul2_t2_p2.sub | 433920000 | (none)
 kia-hyundai/2023_kia_sportage_l2_u2_t2_p2.sub | 433889000 | (none)
 kia-hyundai/2024_genesis_gv80_hatch.sub | 433920000 | (none)

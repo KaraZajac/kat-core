@@ -3,6 +3,20 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **Kia Mobis reads the key of a 2019 Hyundai Ioniq** (Europe), from three presses sdebby gave the
+  [FOB Research Library](https://github.com/KaraZajac/FOB_Research_Library): the same frame as the Kia keys' behind another word
+  (`AEC2`), 4 % slower. The captures say which button is which: 1 Lock and 2 Unlock, as KAT took them to be, and 7 Trunk.
+
+### Fixed
+
+- Kia Mobis: a burst that gives no frame is read once more with more room for each pulse. The recordings of a Kia Niro and of a
+  Kia Sportage give all ten presses, one more each.
+- `Recording::save_sub` keeps the preset of an opened `.sub` or `.fob`; a 2-FSK recording was written as an on-off keyed one.
+
 ## [2.4.0] - 2026-12-26
 
 Nothing in the decoders or the radios changed since 2.3.1: KAT, KAT-GUI, KAT Mobile and kat-core keep one version number, and

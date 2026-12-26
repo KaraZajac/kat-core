@@ -1202,7 +1202,7 @@ impl ProtocolRegistry {
             Box::new(mitsubishi_v1::MitsubishiV1Decoder::new()),
             // KAT's own decoders from recordings (decode-only, no checksum known): each reads a whole
             // burst when it ends and wants a lead, a sync and an exact length up to the burst's end.
-            // Kia Mobis: 195/390 µs FSK Manchester, 6+ ones, 0x6AC2, 72 bits.
+            // Kia Mobis: 195/390 µs FSK Manchester, 6+ ones, 0x6AC2 or 0xAEC2, 72 bits.
             Box::new(kia_mobis::KiaMobisDecoder::new()),
             // Kia Denso: 175/350 µs FSK Manchester, the lead 0xFF935, 112 bits, and the same again.
             Box::new(kia_denso::KiaDensoDecoder::new()),
@@ -2498,6 +2498,8 @@ mod tests {
         assert_eq!(native_button_name("Ford V3", 0x01), None); // generic Lock
         assert_eq!(native_button_name("Renault V1", 2), None); // generic Unlock
         assert_eq!(native_button_name("Kia V7", 1), Some("Lock")); // the references' own names
+        assert_eq!(native_button_name("Kia Mobis", 7), Some("Trunk"));
+        assert_eq!(native_button_name("Kia Mobis", 4), Some("Other")); // generic Trunk, which is 7 here
         assert_eq!(native_button_name("Toyota", 0xD1), Some("Estima"));
         assert_eq!(native_button_name("Toyota", 2), Some("Cmd 2"));
         assert_eq!(native_button_name("Porsche Cayenne", 0x08), Some("Open"));

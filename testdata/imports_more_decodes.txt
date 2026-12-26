@@ -298,7 +298,7 @@ honda/more/short.sub | 433920000 | Honda V1 | x39 | 12 distinct | fnv=C854B7C440
 isuzu/more/2011_isuzu_gm.sub | 433920000 | key | KeeLoq (ZX-730-750-1055) | data=9F3E3582D3D50802/64 sn=10ABCB btn=4 cnt=2FF8 crc=1 tx=1
 isuzu/more/2011_isuzu_gm_1.sub | 433920000 | key | KeeLoq (ZX-730-750-1055) | data=E7E7F948D3D50802/64 sn=10ABCB btn=4 cnt=2FED crc=1 tx=1
 kia-hyundai/more/2019_2022_kia_soul_433_92_fm.sub | 433920000 | (none)
-kia-hyundai/more/2019_2022_kia_sportage_ql_433_92_fm.sub | 433920000 | Kia Mobis | x16 | 9 distinct | fnv=EBE73C792524CC7C
+kia-hyundai/more/2019_2022_kia_sportage_ql_433_92_fm.sub | 433920000 | Kia Mobis | x18 | 10 distinct | fnv=5A29038099D4FC08
 kia-hyundai/more/2020_2022_kia_sorento_433_92_fm.sub | 433920000 | (none)
 kia-hyundai/more/2022_2026_kia_ev6_433_92mhz_fm476.sub | 433920000 | Kia Denso | x10 | 10 distinct | fnv=A8E5ADEEE0E3AE5F
 kia-hyundai/more/2023_kia_soul_433_92_fm.sub | 433920000 | (none)
@@ -314,7 +314,7 @@ kia-hyundai/more/kia4_30ts.sub | 315000000 | Kia V4 | x150 | 30 distinct | fnv=D
 kia-hyundai/more/kia_0_orig.sub | 433920000 | Kia V0 | x30 | 15 distinct | fnv=64C71CDFF85A0DF9
 kia-hyundai/more/kia_carnival_433_92_fm.sub | 433920000 | (none)
 kia-hyundai/more/kia_k7_433_92_fm.sub | 433920000 | Kia Mobis | x12 | 7 distinct | fnv=30F78FD171E24000
-kia-hyundai/more/kia_niro_late_model_433_92_fm.sub | 433920000 | Kia Mobis | x12 | 9 distinct | fnv=41F3039E7E4B79C6
+kia-hyundai/more/kia_niro_late_model_433_92_fm.sub | 433920000 | Kia Mobis | x13 | 10 distinct | fnv=2ABD2441FF34794A
 kia-hyundai/more/kia_seed_raw.sub | 433920000 | Kia V0 | x12 | 4 distinct | fnv=2FE2C0D3D7B05622
 kia-hyundai/more/kia_v1_great_kot.sub | 315000000 | key | Kia V1 | data=B444706E026F0C/57 sn=B444706E btn=2 cnt=6F crc=1 tx=1
 kia-hyundai/more/kia_v3_b.sub | 315000000 | Kia V3 | x45 | 9 distinct | fnv=D230CBC1CBAFDCB0
