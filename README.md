@@ -59,9 +59,9 @@ argument is `SOAPY_HELPER_FLAG`.
 
 ```toml
 [dependencies]
-kat-core = { git = "https://github.com/KaraZajac/kat-core", tag = "v2.4.0" }
+kat-core = { git = "https://github.com/KaraZajac/kat-core", tag = "v2.5.0" }
 # with radios:
-kat-radio = { git = "https://github.com/KaraZajac/kat-core", tag = "v2.4.0" }
+kat-radio = { git = "https://github.com/KaraZajac/kat-core", tag = "v2.5.0" }
 ```
 
 ```rust
@@ -85,7 +85,7 @@ A decoder is added or fixed here, once:
 2. Run the tests. If decodes of the recordings changed, and should have, write the lists again with
    `KAT_UPDATE_GOLDEN=1 cargo test --all-features imports_decode_golden` and read the difference. The recordings in
    `more/` folders have a list and a slower test of their own (`imports_more_decode_golden -- --ignored`).
-3. Set the version in `Cargo.toml` and `radio/Cargo.toml`, describe the change in `CHANGELOG.md`, and tag it (`v2.4.0`).
+3. Set the version in `Cargo.toml` and `radio/Cargo.toml`, describe the change in `CHANGELOG.md`, and tag it (`v2.5.0`).
 4. In each program, name the new tag in `Cargo.toml` (the same one for both libraries) and build it. A new protocol also gets
    its page in KAT's `docs/`.
 

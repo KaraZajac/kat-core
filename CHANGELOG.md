@@ -3,7 +3,9 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
-## [Unreleased]
+## [2.5.0] - 2026-12-26
+
+The key of a 2019 Hyundai Ioniq is read, and two recordings of Kia keys give all their presses.
 
 ### Added
 
