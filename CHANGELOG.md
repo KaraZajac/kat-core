@@ -3,6 +3,11 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [2.4.0] - 2026-12-26
+
+Nothing in the decoders or the radios changed since 2.3.1: KAT, KAT-GUI, KAT Mobile and kat-core keep one version number, and
+KAT Mobile 2.4.0 is out.
+
 ## [2.3.1] - 2026-12-26
 
 Hopping goes on where a receiver hears noise all the time.
