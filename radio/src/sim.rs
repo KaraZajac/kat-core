@@ -1930,7 +1930,7 @@ enum SimDevice {
 /// plus noise (σ per tuned frequency) through [`LiveRx`](super::rx::LiveRx) with `plan`, the device
 /// retuning when asked; a decode pauses the hopper as the app does. The fob is heard only while
 /// the receiver is tuned to `fob_freq` itself. Returns (sample at which each decode of `c` came,
-/// frequency changes, captures that were not `c`).
+/// each frequency change and its sample, captures that were not `c`).
 #[allow(clippy::too_many_arguments)]
 fn hop_run(
     c: &Case,
@@ -1941,7 +1941,7 @@ fn hop_run(
     sigma: &dyn Fn(u32) -> f64,
     dev: SimDevice,
     rng: &mut Rng,
-) -> (Vec<usize>, usize, usize) {
+) -> (Vec<usize>, Vec<(usize, u32)>, usize) {
     use super::rx::{LiveRx, LiveShared};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
@@ -1951,7 +1951,7 @@ fn hop_run(
     let mut tuned = shared.start_frequency();
     let mut live = LiveRx::new(2_000_000, IqFormat::Cs8, tuned, tx);
     let n = clean.len() / 2;
-    let (mut decodes, mut hops, mut other) = (Vec::new(), 0, 0);
+    let (mut decodes, mut hops, mut other) = (Vec::new(), Vec::new(), 0);
     let mut pending: Option<(u32, usize)> = None;
     let mut t = 0usize;
     let sample = |s: usize, f: u32, rng: &mut Rng, out: &mut Vec<u8>| {
@@ -1981,7 +1981,7 @@ fn hop_run(
                     tuned = req;
                     t = (t + 8192).min(n);
                     live.retuned(req, 4000, &shared);
-                    hops += 1;
+                    hops.push((t, req));
                 }
             }
         }
@@ -1998,7 +1998,7 @@ fn hop_run(
                     let from = at.saturating_sub(4000).max(t);
                     cut = Some((from - t, target, (at + 20_000 - from) as u64));
                     tuned = target;
-                    hops += 1;
+                    hops.push((s, target));
                     pending = None;
                 }
             }
@@ -2040,6 +2040,27 @@ fn press_timeline(c: &Case, spec: &Spec, reps: usize, first: f64, every: f64, pr
     (out, starts)
 }
 
+/// Hopping stays with a button that is held down, and is still there for the press after it: left in
+/// the middle of the press, its decode paused the hopper on the next frequency, for five seconds.
+#[test]
+fn hopping_stays_with_a_button_held_down() {
+    use super::hopper::HopPlan;
+    let c = kia_v5();
+    let spec = Spec::live(Modu::Fsk(47_600.0), -10e3, 10.0);
+    let plan = HopPlan::new(vec![315_000_000, 433_920_000], 100);
+    let one = c.truth.iter().map(|p| p.duration_us as f64).sum::<f64>() / 1e6 + 0.015;
+    // Held from 0.25 s for 3.6 s, and pressed once more 1.2 s later.
+    let (mut clean, _) = press_timeline(&c, &spec, (3.6 / one).ceil() as usize, 0.25, 99.0, 1, 6.2, &mut seed(7));
+    let (last, starts) = press_timeline(&c, &spec, 2, 5.05, 99.0, 1, 6.2, &mut seed(9));
+    let from = 2 * starts[0];
+    clean[from..].copy_from_slice(&last[from..]);
+    let (decodes, hops, _) = hop_run(&c, &clean, c.freq, Some(plan), c.freq, &|_| spec.sigma, SimDevice::HackRf, &mut seed(11));
+    // Once there after the press began, no hop any more.
+    let after: Vec<_> = hops.iter().filter(|h| h.0 as f64 > 0.25 * FS).skip_while(|h| h.1 != c.freq).skip(1).collect();
+    assert!(after.is_empty(), "left the button's frequency: {after:?}");
+    assert!(decodes.iter().any(|&t| t > starts[0]), "the press after it was missed: decodes at {decodes:?}");
+}
+
 /// Hopping end to end: presses of a fob caught without hopping, hopping between 315.00 and
 /// 433.92 MHz (the Kia V5 fob on 433.92, the Kia V1 fob on 315), and over the default list, with
 /// the HackRF's and the RTL-SDR's way of retuning. Every press is caught hopping 315 ↔ 433.92 (a
@@ -2063,7 +2084,7 @@ fn sweep_hopping() {
                 let (decodes, hops, other) = hop_run(&c, &clean, c.freq, plan.clone(), c.freq, &sigma, dev, &mut seed(11));
                 let caught: std::collections::BTreeSet<usize> =
                     decodes.iter().filter_map(|&t| starts.iter().rposition(|&s| s < t)).collect();
-                eprintln!("  {list:<10} {:<7} presses caught {}/{}, {hops} hops, {other} other captures", format!("{dev:?}"), caught.len(), starts.len());
+                eprintln!("  {list:<10} {:<7} presses caught {}/{}, {} hops, {other} other captures", format!("{dev:?}"), caught.len(), starts.len(), hops.len());
                 if list != "default" {
                     assert_eq!(caught.len(), starts.len(), "{name}, {list}, {dev:?}");
                 }

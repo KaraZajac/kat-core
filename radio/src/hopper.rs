@@ -9,19 +9,22 @@
 //! KAT replaces the absolute RSSI threshold with the pipeline's squelch (carrier over the tracked
 //! noise floor): it holds while a burst is open, then for [`HOLD_DWELLS`] dwells after it closes
 //! (ProtoPirate's RSSI time-out), and the app pauses it for [`DECODE_PAUSE_DWELLS`] dwells after a
-//! decode. Undecoded activity alone may hold a channel for at most three seconds
-//! (or the configured dwell if longer). The state machine counts samples, not wall time; the receive
-//! threads feed it and perform the retune it asks for.
+//! decode. Activity that nothing decodes holds a frequency for four seconds at most (or for the
+//! dwell, if that is longer), counted from when it began. The state machine counts samples, not wall
+//! time; the receive threads feed it and perform the retune it asks for.
 
 use super::iq_file::parse_frequency_arg;
+use super::pipeline::MAX_BURST_US;
 
 /// Flipper-ARF's default hopper list (Hz).
 pub const DEFAULT_HOP_FREQUENCIES: [u32; 7] =
     [315_000_000, 390_000_000, 430_500_000, 433_920_000, 434_250_000, 434_420_000, 868_350_000];
 /// Time on a quiet frequency before hopping (ProtoPirate's 100 ms tick).
 pub const DEFAULT_DWELL_MS: u32 = 100;
-/// Bound activity-only holds, even if the squelch never closes at high gain.
-const BUSY_LIMIT_SECONDS: f64 = 3.0;
+/// Bound activity-only holds, even if the squelch never closes at high gain. A second longer than
+/// the pipeline's longest burst: a button held down is cut there and decoded, and the pause for that
+/// decode has to come before the hop, or it holds the next frequency instead of this one.
+const ACTIVITY_LIMIT_US: u64 = MAX_BURST_US + 1_000_000;
 /// Hold after a burst closes, in dwells (ProtoPirate: 10 ticks after the RSSI threshold).
 pub const HOLD_DWELLS: u64 = 10;
 /// Pause after a decode, in dwells (ProtoPirate: 50 ticks after a key is found).
@@ -115,9 +118,12 @@ pub struct Hopper {
     plan: HopPlan,
     index: usize,
     dwell: u64,
-    busy_limit: u64,
+    activity_limit: u64,
     on_freq: u64,
     hold: u64,
+    /// Samples since the activity that holds this frequency began, or since the last decode on it.
+    /// Counted from the arrival, a press that came as a decode's pause ran out was cut off.
+    active: u64,
     pause: u64,
     pending: bool,
 }
@@ -127,8 +133,8 @@ impl Hopper {
     pub fn new(plan: HopPlan, sample_rate: f64, index: usize) -> Self {
         let dwell = (plan.dwell_ms as f64 * sample_rate / 1000.0) as u64;
         let index = if plan.frequencies.is_empty() { 0 } else { index % plan.frequencies.len() };
-        let busy_limit = (BUSY_LIMIT_SECONDS * sample_rate).round() as u64;
-        Self { plan, index, dwell: dwell.max(1), busy_limit, on_freq: 0, hold: 0, pause: 0, pending: false }
+        let activity_limit = (ACTIVITY_LIMIT_US as f64 * sample_rate / 1e6).round() as u64;
+        Self { plan, index, dwell: dwell.max(1), activity_limit, on_freq: 0, hold: 0, active: 0, pause: 0, pending: false }
     }
 
     /// Frequency the hopper is on (or last asked for, until [`Hopper::hopped`]).
@@ -155,7 +161,8 @@ impl Hopper {
         } else {
             self.hold.saturating_sub(n)
         };
-        if self.on_freq < self.dwell || self.pause > 0 || (self.hold > 0 && self.on_freq < self.busy_limit) {
+        self.active = if self.hold > 0 { self.active.saturating_add(n) } else { 0 };
+        if self.on_freq < self.dwell || self.pause > 0 || (self.hold > 0 && self.active < self.activity_limit) {
             return None;
         }
         self.pending = true;
@@ -169,6 +176,7 @@ impl Hopper {
     /// and SoapySDR readers never report: hopping stopped for good.
     pub fn hopped(&mut self, target: u32) {
         self.hold = 0;
+        self.active = 0;
         if let Some(i) = self.plan.frequencies.iter().position(|&f| f == target) {
             self.index = i;
         }
@@ -180,6 +188,7 @@ impl Hopper {
     #[allow(dead_code)]
     pub fn cancel(&mut self) {
         self.hold = 0;
+        self.active = 0;
         self.pending = false;
         self.on_freq = 0;
     }
@@ -187,6 +196,8 @@ impl Hopper {
     /// Stay on the current frequency for `dwells` more dwells (e.g. after a decode).
     pub fn pause_dwells(&mut self, dwells: u64) {
         self.pause = self.pause.max(dwells * self.dwell);
+        // What was decoded is no noise: it gets its whole time again.
+        self.active = 0;
     }
 }
 
@@ -247,7 +258,7 @@ mod tests {
     #[test]
     fn noise_cannot_pin_scan_or_leak_into_the_next_channel() {
         let mut h = Hopper::new(plan(), FS, 0);
-        for i in 0..29 {
+        for i in 0..39 {
             assert_eq!(h.advance(100, i % 2 == 0), None);
         }
         assert_eq!(h.advance(100, true), Some(433_920_000));
@@ -259,11 +270,11 @@ mod tests {
     #[test]
     fn continuous_activity_respects_the_sample_rate_and_minimum_dwell() {
         let mut h = Hopper::new(plan(), 2_000_000.0, 0);
-        assert_eq!(h.advance(5_999_999, true), None);
+        assert_eq!(h.advance(7_999_999, true), None);
         assert_eq!(h.advance(1, true), Some(433_920_000));
 
-        let mut h = Hopper::new(HopPlan::new(plan().frequencies, 4_000), FS, 0);
-        assert_eq!(h.advance(3_999, true), None);
+        let mut h = Hopper::new(HopPlan::new(plan().frequencies, 5_000), FS, 0);
+        assert_eq!(h.advance(4_999, true), None);
         assert_eq!(h.advance(1, true), Some(433_920_000));
     }
 
@@ -274,6 +285,33 @@ mod tests {
         h.pause_dwells(DECODE_PAUSE_DWELLS);
         assert_eq!(h.advance(4_999, true), None);
         assert_eq!(h.advance(1, true), Some(433_920_000));
+    }
+
+    /// The pipeline cuts a button held down after [`MAX_BURST_US`]; its decode comes a moment later,
+    /// and no hop before it, however long the button is held.
+    #[test]
+    fn a_button_held_down_keeps_its_frequency() {
+        for dwell_ms in [20, 100, 1_000] {
+            let mut h = Hopper::new(HopPlan::new(plan().frequencies, dwell_ms), FS, 0);
+            let until_decoded = (MAX_BURST_US as f64 * FS / 1e6) as u64 + 900;
+            for _ in 0..5 {
+                assert_eq!(h.advance(until_decoded, true), None, "dwell {dwell_ms} ms");
+                h.pause_dwells(DECODE_PAUSE_DWELLS);
+            }
+        }
+    }
+
+    /// A press that is on the air as the pause of the last decode runs out is heard to its end.
+    #[test]
+    fn a_press_at_the_end_of_a_decodes_pause_is_heard_out() {
+        let mut h = Hopper::new(plan(), FS, 0);
+        assert_eq!(h.advance(500, true), None);
+        h.pause_dwells(DECODE_PAUSE_DWELLS);
+        // Quiet for 4.8 of the 5 seconds, then the next press, for 0.7 s.
+        assert_eq!(h.advance(4_800, false), None);
+        assert_eq!(h.advance(700, true), None);
+        assert_eq!(h.advance(999, false), None);
+        assert_eq!(h.advance(1, false), Some(433_920_000));
     }
 
     #[test]

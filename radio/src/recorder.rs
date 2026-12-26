@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn user_named_recordings_get_a_sidecar() {
         use crate::iq_file::IqFileSpec;
-        let dir = std::env::temp_dir().join(format!("kat_rec_sidecar_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kat_rec_sidecar_named_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (lo, rate, target) = (433_670_000, 2_000_000, 433_920_000);
         let mine = dir.join("zafira.cs8");
