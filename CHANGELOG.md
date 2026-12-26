@@ -3,6 +3,19 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [2.3.1] - 2026-12-26
+
+Hopping goes on where a receiver hears noise all the time.
+
+### Fixed
+
+- **Hopping no longer stays on one frequency for good where noise keeps the squelch open**, as at a high gain
+  ([#1](https://github.com/KaraZajac/kat-core/pull/1)). Activity that nothing decodes holds a frequency for four seconds at
+  most, or for the dwell if that is longer; before, each new burst of noise began the wait again. The pause after a decode
+  runs on in noise too.
+- The same hop plan given again, as KAT-GUI does whenever a gain is changed, no longer starts the wait on a frequency over
+  ([#1](https://github.com/KaraZajac/kat-core/pull/1)).
+
 ## [2.3.0] - 2026-12-25
 
 Nothing in the decoders or the radios changed since 2.2.0: KAT, KAT-GUI, KAT Mobile and kat-core keep one version number, and KAT-GUI 2.3.0 is out.
