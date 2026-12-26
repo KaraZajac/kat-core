@@ -669,11 +669,17 @@ impl Recording {
     }
 
     /// Write the pulses as a Flipper RAW file. One file has one preset: of the remotes of both kinds, on-off
-    /// keyed and 2-FSK, it is the one for the kind most frames were.
+    /// keyed and 2-FSK, it is the one for the kind most frames were. A recording opened from a `.sub` or a `.fob`
+    /// keeps the preset it had: nothing else in it says which kind it is.
     pub fn save_sub(&self, path: &Path) -> Result<(), String> {
         let read = || self.bursts.iter().filter(|b| b.frame.is_some());
         let of: Vec<&Burst> = if read().next().is_some() { read().collect() } else { self.bursts.iter().collect() };
-        let fm = of.iter().filter(|b| b.path == Some(RfModulation::FM)).count() * 2 > of.len();
+        let told = of.iter().any(|b| b.path.is_some());
+        let fm = if told {
+            of.iter().filter(|b| b.path == Some(RfModulation::FM)).count() * 2 > of.len()
+        } else {
+            self.modulation == Some(RfModulation::FM)
+        };
         // On the carrier it was sent on, to the kHz, as [`Capture::heard_frequency`] has it.
         let mut carriers: Vec<u32> = of.iter().filter_map(|b| b.carrier_hz).collect();
         carriers.sort_unstable();
@@ -689,7 +695,8 @@ impl Recording {
                 left -= piece;
             }
         }
-        let capture = Capture::from_pairs_with_rf(0, frequency, pairs, Some(if fm { RfModulation::FM } else { RfModulation::AM }));
+        let mut capture = Capture::from_pairs_with_rf(0, frequency, pairs, Some(if fm { RfModulation::FM } else { RfModulation::AM }));
+        capture.rf_preset = self.rf_preset.clone().filter(|_| !told);
         crate::export::flipper::export_flipper_sub(&capture, path).map_err(|e| format!("It could not be written: {e:#}"))
     }
 
@@ -1272,6 +1279,24 @@ mod tests {
         let presses: Vec<(Vec<usize>, u64, u64)> = r.presses.iter().map(|p| (p.frames.clone(), p.start_us, p.end_us)).collect();
         assert_eq!(presses, [(vec![0, 2], 0, 490_000), (vec![1], 200_000, 290_000), (vec![3], 2_000_000, 2_090_000)]);
         assert_eq!(r.remotes().iter().map(|x| x.2.clone()).collect::<Vec<_>>(), [vec![0, 2], vec![1]]);
+    }
+
+    /// A file saved again reads as it did: a 2-FSK recording was written as an on-off keyed one, which no FM decoder takes.
+    #[test]
+    fn a_file_is_saved_with_its_own_preset() {
+        let dir = std::env::temp_dir().join(format!("kat-core-resave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, preset) in [("kia-hyundai/kia_v5_x20.sub", "2FSK"), ("ford/2008_focus_lock.sub", "Ook")] {
+            let Some(opened) = library(file) else { return };
+            let read = |r: &Recording| r.frames.iter().map(|f| (f.protocol.clone(), f.signal.data)).collect::<Vec<_>>();
+            assert!(!opened.frames.is_empty(), "{file}");
+            let again = dir.join("again.sub");
+            opened.save_sub(&again).unwrap();
+            let text = std::fs::read_to_string(&again).unwrap();
+            assert!(text.lines().any(|l| l.starts_with("Preset:") && l.contains(preset)), "{file}");
+            assert_eq!(read(&open(&again).unwrap()), read(&opened), "{file}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What a folder of recordings opens to, one line each: `KAT_OPEN=<file or folder> cargo test -p
