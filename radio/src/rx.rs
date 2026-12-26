@@ -154,7 +154,13 @@ impl LiveShared {
 
     /// Install or clear the hop plan (takes effect in the receive thread).
     pub fn set_hop_plan(&self, plan: Option<HopPlan>) {
-        *self.hop_plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+        // GUI gain sliders resend the tuning. Keep elapsed dwell and decode pause
+        // when the frequencies and dwell are unchanged.
+        let mut current = self.hop_plan.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == plan {
+            return;
+        }
+        *current = plan;
         self.hop_generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -455,6 +461,29 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no captures from silence");
     }
 
+    #[test]
+    fn resending_the_plan_preserves_dwell_and_pause() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (a, b) = (315_000_000, 433_920_000);
+        let shared = LiveShared::new(Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(0)), a);
+        let mut live = LiveRx::new(2_000_000, IqFormat::Cs8, a, tx);
+        let plan = HopPlan::new(vec![a, b], 100);
+        let buf = quiet(200_000); // 50 ms of CS8
+        // A slider sends the same plan more often than the dwell expires.
+        for expected in [0, b] {
+            shared.set_hop_plan(Some(plan.clone()));
+            live.process(&buf, &shared);
+            assert_eq!(shared.hop_request.swap(0, Ordering::SeqCst), expected);
+        }
+        live.retuned(b, 0, &shared);
+        shared.hop_pause_dwells.store(2, Ordering::SeqCst);
+        for expected in [0, 0, 0, a] {
+            shared.set_hop_plan(Some(plan.clone()));
+            live.process(&buf, &shared);
+            assert_eq!(shared.hop_request.swap(0, Ordering::SeqCst), expected);
+        }
+    }
+
     /// A retune asked for under the previous hop plan that lands after a new one was installed (a
     /// `:hop` while hopping) leaves the hopper where the radio is, and hopping goes on. The hopper
     /// used to count that retune as its own next hop, then ask for the frequency the radio was
@@ -471,8 +500,8 @@ mod tests {
         live.process(&quiet, &shared);
         let asked = shared.hop_request.swap(0, Ordering::SeqCst);
         assert_eq!(asked, 433_920_000);
-        // The plan comes again before the radio has retuned; the next buffer is still from 315 MHz.
-        shared.set_hop_plan(Some(plan));
+        // Change the dwell before the radio has retuned. The next buffer is still from 315 MHz.
+        shared.set_hop_plan(Some(HopPlan::new(plan.frequencies, 55)));
         live.process(&quiet[..1000], &shared);
         // The radio then retunes to 433.92 MHz. From here on, the RTL-SDR reader's loop.
         let (mut tag, mut current) = (asked, 315_000_000);
