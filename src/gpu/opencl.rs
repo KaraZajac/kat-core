@@ -134,7 +134,9 @@ fn library_candidates() -> Vec<String> {
     if let Some(path) = std::env::var_os("KAT_OPENCL_LIB") {
         names.push(path.to_string_lossy().into_owned());
     }
-    let usual: &[&str] = if cfg!(target_os = "android") {
+    let usual: &[&str] = if cfg!(all(target_os = "android", target_pointer_width = "32")) {
+        &["libOpenCL.so", "/vendor/lib/libOpenCL.so", "/system/vendor/lib/libOpenCL.so", "/system/lib/libOpenCL.so"]
+    } else if cfg!(target_os = "android") {
         &["libOpenCL.so", "/vendor/lib64/libOpenCL.so", "/system/vendor/lib64/libOpenCL.so", "/system/lib64/libOpenCL.so"]
     } else if cfg!(target_os = "windows") {
         &["OpenCL.dll"]

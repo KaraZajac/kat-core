@@ -57,6 +57,30 @@ jobs:
       - name: Test the RTL-SDR driver
         run: cargo test --locked -p rtl-sdr-rs --features rtl-sdr-rs/gpl-tuners
 
+  # The core as a 32-bit program: KAT Mobile runs on 32-bit phones too (many small Android Go phones). A size that
+  # does not fit 32 bits fails here. Rust brings the C library and the linker for this target.
+  test-32-bit:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_TARGET: i686-unknown-linux-musl
+      CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C link-self-contained=yes -C linker-flavor=ld.lld
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch the recordings
+        run: git submodule update --init --checkout --depth 1 IMPORTS
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "$CARGO_BUILD_TARGET"
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test kat-core
+        run: cargo test --locked --features testing
+
   # Windows x64 with MSYS2's UCRT64 environment, which packages Rust, libusb and the HackRF library: what KAT
   # is built with.
   windows:

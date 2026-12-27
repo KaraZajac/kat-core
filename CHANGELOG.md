@@ -3,6 +3,19 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [2.5.1] - 2026-12-26
+
+For KAT Mobile on 32-bit phones; the decoders and the radios are as in 2.5.0.
+
+### Added
+
+- CI runs the core's tests as a 32-bit program too: KAT Mobile runs on 32-bit phones now.
+
+### Fixed
+
+- On a 32-bit Android the OpenCL search looks for the phone's library in its 32-bit folders (`/vendor/lib`, not
+  `/vendor/lib64`).
+
 ## [2.5.0] - 2026-12-26
 
 The key of a 2019 Hyundai Ioniq is read, and two recordings of Kia keys give all their presses.
