@@ -793,6 +793,79 @@ fn image_of_a_strong_fob_is_not_a_second_capture() {
     assert!(burst_decodes(&bursts, &c) && (bursts[0].offset_hz - 40e3).abs() < 3e3, "{:?}", summary(&bursts));
 }
 
+/// `c`'s frame `n` times, 12 ms apart, the last pause 15 ms (an FSK fob's carrier stays on in them, on one tone).
+fn pressed(c: &Case, n: usize) -> Vec<LevelDuration> {
+    let mut v = Vec::new();
+    for k in 0..n {
+        v.extend_from_slice(&c.truth);
+        v.push(LevelDuration::new(false, if k + 1 < n { 12_000 } else { 15_000 }));
+    }
+    v
+}
+
+/// A fob over a nearly silent receiver (a PortaPack's recording at low gain: one sample in ten off zero before the
+/// press): rounding its samples makes noise over the whole band, far over the floor learned, and a bump in it
+/// now and then stood out as a signal of its own under the fob, some 40 dB down.
+#[test]
+fn noise_a_strong_fob_makes_is_not_a_capture() {
+    for (c, modu) in [(short(&kia_v5()), Modu::Fsk(47_600.0)), (short(&kia_v1()), Modu::Ook)] {
+        let press = pressed(&c, 3);
+        for s in 0..6 {
+            let iq = synth_mix(&[(&press, modu, 120e3, 8.0 + 3.0 * s as f64, 20.0)], 0.3, None, &mut seed(s));
+            let bursts = run_pipeline(&iq, &Spec::live(modu, 120e3, 30.0), c.freq);
+            assert_eq!(bursts.len(), 1, "{} seed {s}: {:?}", c.proto, summary(&bursts));
+            assert!(burst_decodes(&bursts, &c), "{} seed {s}: {:?}", c.proto, summary(&bursts));
+        }
+    }
+}
+
+/// A fob held to the antenna: the converter clips, and the harmonics of the fob fold back into the band as
+/// copies of it, 10 dB down and less (its image is there too). One capture, the fob's.
+#[test]
+fn copies_of_an_overloading_fob_are_not_captures() {
+    for (c, modu) in [(short(&kia_v5()), Modu::Fsk(47_600.0)), (short(&kia_v1()), Modu::Ook)] {
+        let press = pressed(&c, 3);
+        for (k, (off, amp)) in [(60e3, 300.0), (130e3, 900.0), (190e3, 500.0), (290e3, 1_200.0)].into_iter().enumerate() {
+            let iq = synth_mix(&[(&press, modu, off, amp, 20.0)], 1.0, Some(-40.0), &mut seed(k as u64));
+            let bursts = run_pipeline(&iq, &Spec::live(modu, off, 30.0), c.freq);
+            assert_eq!(bursts.len(), 1, "{} at {off} Hz, {amp} LSB: {:?}", c.proto, summary(&bursts));
+            assert!((bursts[0].offset_hz as f64 - off).abs() < 5e3, "{} at {off} Hz: {:?}", c.proto, summary(&bursts));
+        }
+    }
+}
+
+/// What is dropped under a strong fob is only what it makes itself: a second fob pressed in the middle of a long
+/// press of the first, 13 to 25 dB weaker, is received, on the LO too, where only its sides are searched. (Not
+/// always one closer to it than some 450 kHz: its bins may be counted to the strong one's.)
+#[test]
+fn a_weaker_fob_under_a_strong_one_is_received() {
+    let (fsk, ook) = (short(&kia_v5()), short(&kia_v1()));
+    let mut lost = Vec::new();
+    for (strong, weak, modu, weak_modu) in [
+        (&fsk, &ook, Modu::Fsk(47_600.0), Modu::Ook),
+        (&ook, &fsk, Modu::Ook, Modu::Fsk(47_600.0)),
+        (&fsk, &fsk, Modu::Fsk(47_600.0), Modu::Fsk(47_600.0)),
+    ] {
+        let long = pressed(strong, 6);
+        for (off, down) in [(-60e3, 13.0), (-120e3, 19.0), (-420e3, 25.0), (-TUNE + 2e3, 13.0)] {
+            let near_fsk = off > -100e3 && matches!((modu, weak_modu), (Modu::Fsk(_), Modu::Fsk(_)));
+            // A strong OOK fob covers the sides of one on the LO half of the time.
+            let on_lo = off < -200e3 && down < 14.0 && matches!(modu, Modu::Ook);
+            if near_fsk || on_lo {
+                continue;
+            }
+            let amp = AMP * 10f64.powf(-down / 20.0);
+            let iq = synth_mix(&[(&long, modu, 380e3, AMP, 20.0), (&weak.truth, weak_modu, off, amp, 95.0)], 1.0, None, &mut seed(3));
+            let bursts = run_pipeline(&iq, &Spec::live(modu, 0.0, 30.0), weak.freq);
+            let found = decoding_offsets(&bursts, weak);
+            if !found.iter().any(|&o| (o as f64 - off).abs() < 5e3) {
+                lost.push(format!("{modu:?} over {weak_modu:?} at {off} Hz, {down} dB down: {:?}", summary(&bursts)));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 /// The pipeline is rate-aware: rtl_sdr's 2.048 and 2.4 MS/s decode like 2 MS/s.
 #[test]
 fn other_sample_rates_decode() {

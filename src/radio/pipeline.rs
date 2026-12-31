@@ -28,8 +28,11 @@
 //!     carrier), else its bins are re-baselined (a steady carrier, a moved floor).
 //!   → per closed burst: carrier = centre of its bins, weighted by how much their power changed
 //!     while it was on (the OOK carrier, or between the FSK tones). A burst ≥ 10 dB weaker than
-//!     one it is keyed with is that one's artifact (I/Q image, spur) and is dropped, and so is one
-//!     that ends up on the carrier of a stronger burst at the same time (a duplicate).
+//!     one it is keyed with is that one's artifact (I/Q image, spur) and is dropped. So is one that
+//!     is on only with such a burst and stands < 5 dB over the noise of that time (the noise a
+//!     strong fob makes in the whole band; nothing decodes there), one ≥ 3 dB weaker with the same
+//!     pulses (a harmonic of a fob that overloads the converter), and one that ends up on the
+//!     carrier of a stronger burst at the same time (a duplicate).
 //!   → mixer (carrier → 0 Hz) → FIR ÷D1 → channel FIR ÷2 (±100 kHz pass, ±150 kHz stop,
 //!     ~250 kS/s); noise level from the quiet channel samples around the burst (capped by the
 //!     burst's own quietest stretches)
@@ -102,6 +105,24 @@ const EDGE_FRACTION: f64 = 0.45;
 const ARTIFACT_COINCIDENCE: f32 = 0.9;
 const ARTIFACT_RATIO: f32 = 10.0;
 const ARTIFACT_CORRELATION: f32 = 0.5;
+/// A burst that is on only while one at least 10 dB stronger is, and stands less than this (5 dB) over the noise
+/// of that time, is dropped however it is keyed. A strong fob raises the noise of the whole band (the converter's
+/// rounding, the oscillator's skirt), and a bump in that noise, like an image at the detector's limit, comes and
+/// goes by chance and not in step with its source. No fob is lost: the weakest that decodes stands 5.6 dB over it.
+const FAINT_RATIO: f32 = 3.16;
+/// Bins needed away from both bursts to tell that noise from (else the tracked floor is taken for it).
+const FAINT_NOISE_BINS: usize = 8;
+/// A burst with the pulses of one at least 3 dB stronger is dropped too: this share of its edges (at least this
+/// many) falls on edges of that one, within 30 µs or a fifth of what is usual between them. An overloaded
+/// converter makes such copies, the harmonics of a fob folded back into the band, the strongest 9.5 dB down.
+const COPY_RATIO: f32 = 2.0;
+const COPY_EDGES: f32 = 0.9;
+const COPY_MIN_EDGES: usize = 16;
+const COPY_TOLERANCE_US: f64 = 30.0;
+/// The pulses are compared over this much from the burst's start, with this many of the strongest bursts: slicing
+/// them takes time, and a live receiver does not wait.
+const COPY_MAX_US: u64 = 500_000;
+const COPY_SOURCES: usize = 3;
 /// One transmitter is one burst: a burst whose carrier ends up this close to that of a stronger
 /// burst overlapping it in time is a duplicate of it (a weak spectral line of the same transmitter,
 /// filtered again around the main carrier) and is dropped.
@@ -576,6 +597,8 @@ struct ClosedBurst {
     strength: f32,
     /// Carrier (Hz, wide band): where it was finally sliced, or the estimate.
     carrier_hz: f64,
+    /// Its power peaks ([OpenBurst::core]).
+    core: u128,
     first_block: u64,
     history: Vec<f32>,
     /// Cut at MAX_BURST_US and continued by an open burst (not a duplicate of it).
@@ -595,19 +618,10 @@ struct Closed {
 /// levels correlated, or `a` on all through it and starting and ending with it (a steady FSK fob
 /// and its spur).
 fn keyed_together(b0: u64, b_hist: &[f32], a0: u64, a_hist: &[f32]) -> bool {
-    let a_at = |k: u64| if k >= a0 { a_hist.get((k - a0) as usize).copied().unwrap_or(f32::NAN) } else { f32::NAN };
-    let b_blocks: Vec<u64> = (0..b_hist.len()).filter(|&i| !b_hist[i].is_nan()).map(|i| b0 + i as u64).collect();
-    let (Some(&first), Some(&last)) = (b_blocks.first(), b_blocks.last()) else {
+    let Some((first, last, both)) = on_together(b0, b_hist, a0, a_hist) else {
         return false;
     };
-    let both: Vec<(f32, f32)> = b_blocks
-        .iter()
-        .filter(|&&k| !a_at(k).is_nan())
-        .map(|&k| (b_hist[(k - b0) as usize], a_at(k)))
-        .collect();
-    if (both.len() as f32) < ARTIFACT_COINCIDENCE * b_blocks.len() as f32 {
-        return false;
-    }
+    let a_at = |k: u64| if k >= a0 { a_hist.get((k - a0) as usize).copied().unwrap_or(f32::NAN) } else { f32::NAN };
     let span = last - first + 1;
     let a_in_span = (first..=last).filter(|&k| !a_at(k).is_nan()).count();
     if (a_in_span as f32) < ARTIFACT_COINCIDENCE * span as f32 {
@@ -620,6 +634,55 @@ fn keyed_together(b0: u64, b_hist: &[f32], a0: u64, a_hist: &[f32]) -> bool {
     let a_last = a0 + a_hist.iter().rposition(|l| !l.is_nan()).unwrap_or(0) as u64;
     let tolerance = (span / 50).max(8);
     a_first.abs_diff(first) <= tolerance && a_last.abs_diff(last) <= tolerance
+}
+
+/// A burst's first and last present block, and its level and the other burst's where both are present.
+type Together = (u64, u64, Vec<(f32, f32)>);
+
+/// [Together] if burst `b` (as in [keyed_together]) is present (almost) only when burst `a` is.
+fn on_together(b0: u64, b_hist: &[f32], a0: u64, a_hist: &[f32]) -> Option<Together> {
+    let a_at = |k: u64| if k >= a0 { a_hist.get((k - a0) as usize).copied().unwrap_or(f32::NAN) } else { f32::NAN };
+    let b_blocks: Vec<u64> = (0..b_hist.len()).filter(|&i| !b_hist[i].is_nan()).map(|i| b0 + i as u64).collect();
+    let (&first, &last) = (b_blocks.first()?, b_blocks.last()?);
+    let both: Vec<(f32, f32)> =
+        b_blocks.iter().map(|&k| (b_hist[(k - b0) as usize], a_at(k))).filter(|(_, a)| !a.is_nan()).collect();
+    (both.len() as f32 >= ARTIFACT_COINCIDENCE * b_blocks.len() as f32).then_some((first, last, both))
+}
+
+/// When a sliced burst changes level (µs from the start of its region).
+#[derive(Debug, Clone)]
+struct Keying {
+    /// Between two tones, else on and off.
+    fsk: bool,
+    /// The level before the first edge.
+    init: bool,
+    edges: Vec<f64>,
+}
+
+impl Keying {
+    /// Up or down at edge `k`.
+    fn rises(&self, k: usize) -> bool {
+        self.init == (k % 2 == 1)
+    }
+
+    /// True if these are the pulses of `source`: nearly every edge falls on one of it. Two bursts keyed on and
+    /// off go on and off together then: the two tones of an FSK fob, one on while the other is off, are no copies.
+    fn copies(&self, source: &Keying) -> bool {
+        let from = &source.edges;
+        if self.edges.len() < COPY_MIN_EDGES || from.len() < 2 {
+            return false;
+        }
+        let mut apart: Vec<f64> = from.windows(2).map(|w| w[1] - w[0]).collect();
+        let mid = apart.len() / 2;
+        let tolerance = COPY_TOLERANCE_US.min(*apart.select_nth_unstable_by(mid, f64::total_cmp).1 / 5.0);
+        let same_way = !self.fsk && !source.fsk;
+        let shared = self.edges.iter().enumerate().filter(|&(k, &t)| {
+            let after = from.partition_point(|&x| x < t);
+            (after.saturating_sub(2)..(after + 2).min(from.len()))
+                .any(|j| (from[j] - t).abs() <= tolerance && (!same_way || self.rises(k) == source.rises(j)))
+        });
+        shared.count() as f32 >= COPY_EDGES * self.edges.len() as f32
+    }
 }
 
 /// Pearson correlation of paired values (0 if either side is constant).
@@ -1315,12 +1378,60 @@ impl RxPipeline {
         wrap_hz(d.freq(pos), self.fs_w)
     }
 
-    /// True if `b` is keyed with a burst at least 10 dB stronger: its artifact.
+    /// True if `b` is an artifact of a burst at least 10 dB stronger: keyed with it, or on with it and
+    /// lost in the noise it makes.
     fn is_artifact(&self, b: &OpenBurst) -> bool {
         let allowed = self.det.allowed;
         let s = ARTIFACT_RATIO * b.strength(allowed);
-        self.bursts.iter().any(|o| o.strength(allowed) >= s && keyed_together(b.first_block, &b.history, o.first_block, &o.history))
-            || self.recent.iter().any(|o| o.strength >= s && keyed_together(b.first_block, &b.history, o.first_block, &o.history))
+        let of = |first: u64, history: &[f32], core: u128| {
+            keyed_together(b.first_block, &b.history, first, history)
+                || (on_together(b.first_block, &b.history, first, history).is_some() && self.is_faint(b, core))
+        };
+        self.bursts.iter().any(|o| o.strength(allowed) >= s && of(o.first_block, &o.history, o.core))
+            || self.recent.iter().any(|o| o.strength >= s && of(o.first_block, &o.history, o.core))
+    }
+
+    /// True if `b` stands less than 5 dB over the noise there was in its blocks: the middle of the band away
+    /// from it and from the peaks of the `strong` burst it was on with.
+    fn is_faint(&self, b: &OpenBurst, strong: u128) -> bool {
+        let d = &self.det;
+        if d.floor.is_empty() {
+            return false;
+        }
+        let over = |i: usize| b.excess[i] / (b.present_blocks.max(1) as f32 * d.floor[i]);
+        let bins = |m: u128| (0..d.space.n).filter(move |&i| BinSpace::has(m, i));
+        // Of a fob on the LO only the sides are in the band searched: its level is that of the blind bins there.
+        let own = b.core | d.space.dilate(b.core, 2) & !d.allowed;
+        let Some(peak) = bins(own).max_by(|&x, &y| over(x).total_cmp(&over(y))) else {
+            return false;
+        };
+        let rest: Vec<f32> = bins(d.allowed & !d.space.dilate(strong | 1 << peak, d.join)).map(over).collect();
+        let noise = if rest.len() >= FAINT_NOISE_BINS { quantile(&rest, 0.5).max(0.0) } else { 0.0 };
+        over(peak) - noise < FAINT_RATIO * (1.0 + noise)
+    }
+
+    /// True if `b`, sliced over `region` into `keying`, has the pulses of a burst at least 3 dB stronger that it
+    /// was on with (that one sliced over the same time).
+    fn is_copy(&self, b: &OpenBurst, region: (u64, u64), keying: &Keying) -> bool {
+        let allowed = self.det.allowed;
+        let s = COPY_RATIO * b.strength(allowed);
+        let with = |first: u64, history: &[f32]| on_together(b.first_block, &b.history, first, history).is_some();
+        let open = self.bursts.iter().map(|o| (o.strength(allowed), o)).filter(|(p, o)| *p >= s && with(o.first_block, &o.history));
+        let recent = self.recent.iter().filter(|o| o.strength >= s && with(o.first_block, &o.history));
+        let mut sources: Vec<(f32, f64)> =
+            open.map(|(p, o)| (p, self.carrier_hz(o))).chain(recent.map(|o| (o.strength, o.carrier_hz))).collect();
+        if sources.is_empty() {
+            return false;
+        }
+        sources.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let end = region.1.min(region.0 + self.us_to_wide(COPY_MAX_US));
+        let mut keying = keying.clone();
+        keying.edges.retain(|&t| t < (end - region.0) as f64 * 1e6 / self.fs_w - COPY_TOLERANCE_US);
+        // The stronger one may be on before and after `b`: its noise is the detector's floor.
+        let time = OpenBurst { continued: true, cut: true, ..b.clone() };
+        sources.iter().take(COPY_SOURCES).any(|&(_, carrier)| {
+            self.slice_around(&time, (region.0, end), carrier, end, region.0).is_some_and(|o| keying.copies(&o.keying))
+        })
     }
 
     /// True if a stronger burst (open or just closed) on the same carrier overlaps `[first, last)`.
@@ -1347,9 +1458,10 @@ impl RxPipeline {
         let mut burst = None;
         let mut last_gap = None;
         if !artifact && b.present_blocks >= MIN_PRESENT_BLOCKS {
-            if let Some((found, gap)) = self.finalize(&b, carrier, close, prev_end) {
+            if let Some((found, gap, keying)) = self.finalize(&b, carrier, close, prev_end) {
                 carrier = self.target_w() + found.offset_hz as f64;
-                if !self.is_duplicate(b.first_present, b.last_present_end, carrier, strength) {
+                let region = (found.start_sample / self.wide_decim as u64, found.end_sample / self.wide_decim as u64);
+                if !self.is_duplicate(b.first_present, b.last_present_end, carrier, strength) && !self.is_copy(&b, region, &keying) {
                     (burst, last_gap) = (Some(found), gap);
                 }
             }
@@ -1359,6 +1471,7 @@ impl RxPipeline {
             last_present_end: b.last_present_end,
             strength,
             carrier_hz: carrier,
+            core: b.core,
             first_block: b.first_block,
             history: b.history,
             continued: false,
@@ -1402,7 +1515,7 @@ impl RxPipeline {
     /// Channel-filter a completed burst around its carrier and slice it into AM and/or FM pairs.
     /// If the slicer finds the carrier (OOK) or the middle of the tones (FSK) far from the centre,
     /// the burst is filtered and sliced again around what it found.
-    fn finalize(&self, b: &OpenBurst, carrier: f64, close: u64, prev_end: u64) -> Option<(Burst, Option<u64>)> {
+    fn finalize(&self, b: &OpenBurst, carrier: f64, close: u64, prev_end: u64) -> Option<(Burst, Option<u64>, Keying)> {
         let blk = self.det.block as u64;
         let region_start = b.first_present.saturating_sub(2 * blk).max(self.buf_start + self.chan_len_w);
         let region_end = (b.last_present_end + 2 * blk).min(self.buf_end());
@@ -1431,7 +1544,7 @@ impl RxPipeline {
             deviation_hz: s.deviation_hz,
             iq: None, // filled from the IQ ring in `attach_iq` once the burst is returned
         };
-        Some((burst, s.last_gap.map(|g| g.max(0.0) as u64)))
+        Some((burst, s.last_gap.map(|g| g.max(0.0) as u64), s.keying))
     }
 
     /// Extract the burst region `[region_start, region_end)` (wide samples) into a channel centred
@@ -1506,6 +1619,8 @@ struct SliceOut {
     deviation_hz: Option<f32>,
     /// Middle of the last frame gap (a low of ≥ 6 ms; for FSK a level of either tone): samples.
     last_gap: Option<f64>,
+    /// The edges of the FM pairs, else of the AM pairs.
+    keying: Keying,
 }
 
 /// Slice a burst's channel samples `z` (rate `fs`, carrier near 0 Hz, noise power `floor` per
@@ -1620,6 +1735,11 @@ fn slice_burst(
         (Some(f), Some(_)) => last_long_level(f.init, &f.edges, z.len(), FRAME_GAP_US / to_us, true),
         _ => last_long_level(am.init, &am.edges, z.len(), FRAME_GAP_US / to_us, false),
     };
+    let (fsk, init, edges) = match (&fm, &fm_pairs) {
+        (Some(f), Some(_)) => (true, f.init, &f.edges),
+        _ => (false, am.init, &am.edges),
+    };
+    let keying = Keying { fsk, init, edges: edges.iter().map(|e| e * to_us).collect() };
     let lead_us = |init: bool, edges: &[f64]| if init { 0 } else { edges.first().map_or(0, |e| (e * to_us).round() as u32) };
     Some(SliceOut {
         am_lead_us: lead_us(am.init, &am.edges),
@@ -1630,6 +1750,7 @@ fn slice_burst(
         snr_db: 20.0 * (am.hi / am.noise).log10(),
         offset_hz,
         last_gap,
+        keying,
     })
 }
 
@@ -2273,6 +2394,39 @@ mod tests {
         assert!(keyed_together(30, &copy, 30, &src));
         let flat = vec![10.0f32; 24];
         assert!(keyed_together(30, &flat, 31, &[20.0f32; 22]));
+    }
+
+    #[test]
+    fn copies_change_level_with_their_source() {
+        // 120 half bits of 200 µs, some twice as long.
+        let mut t = 500.0;
+        let edges: Vec<f64> = (0..120u32)
+            .map(|k| {
+                t += if k * 7 % 5 < 2 { 400.0 } else { 200.0 };
+                t
+            })
+            .collect();
+        let keyed = |fsk: bool, init: bool, edges: &[f64]| Keying { fsk, init, edges: edges.to_vec() };
+        let fob = keyed(false, false, &edges);
+        // Up to 25 µs early or late, and with a few edges of its own.
+        let mut off: Vec<f64> = edges.iter().enumerate().map(|(k, e)| e + [-25.0, 0.0, 10.0, 25.0][k % 4]).collect();
+        assert!(keyed(false, false, &off).copies(&fob));
+        off.extend([t + 1_000.0, t + 1_300.0, t + 1_500.0, t + 1_800.0]);
+        assert!(keyed(false, false, &off).copies(&fob));
+        // On while the other is off: the second tone of an FSK fob, not a copy. The harmonic of an FSK fob may
+        // be upside down, or one tone of it keyed on and off.
+        assert!(!keyed(false, true, &edges).copies(&fob));
+        assert!(keyed(true, true, &edges).copies(&keyed(true, false, &edges)));
+        assert!(keyed(false, true, &edges).copies(&keyed(true, false, &edges)));
+        // Another fob: another clock, or the same one out of step.
+        let slower: Vec<f64> = (0..120).map(|k| 480.0 + 317.0 * k as f64).collect();
+        assert!(!keyed(true, false, &slower).copies(&keyed(true, false, &edges)));
+        let later: Vec<f64> = edges.iter().map(|e| e + 90.0).collect();
+        assert!(!keyed(true, false, &later).copies(&keyed(true, false, &edges)));
+        // Too few edges to tell.
+        assert!(!keyed(false, false, &edges[..COPY_MIN_EDGES - 1]).copies(&fob));
+        assert!(keyed(false, false, &edges[..COPY_MIN_EDGES]).copies(&fob));
+        assert!(!fob.copies(&keyed(false, false, &edges[..1])));
     }
 
     #[test]

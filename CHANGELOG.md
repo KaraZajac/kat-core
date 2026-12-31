@@ -3,6 +3,18 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **A key close to the receiver is one signal, not several.** Weak echoes of it came out as signals of their own, unread:
+  bumps in the noise that a strong signal makes in the whole band, its mirror image where that is hardly detected, and, from a
+  key that overloads the receiver, copies of it on other frequencies. A signal is dropped now if it was on only while one at
+  least 10 dB stronger was and stands less than 5 dB over the noise of that time (the weakest of 60 remotes needs 5.6 dB to
+  decode), or if it has the pulses of one at least 3 dB stronger. Of made-up presses 8 % gave a signal too many before and
+  0.6 % do now; a second, weaker key pressed at the same time is received as often as before. It came up in a capture sdebby
+  gave the [FOB Research Library](https://github.com/KaraZajac/FOB_Research_Library/pull/2): its pulses were an echo's.
+
 ## [2.5.1] - 2026-12-26
 
 For KAT Mobile on 32-bit phones; the decoders and the radios are as in 2.5.0.
