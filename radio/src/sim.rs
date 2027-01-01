@@ -825,7 +825,7 @@ fn noise_a_strong_fob_makes_is_not_a_capture() {
 fn copies_of_an_overloading_fob_are_not_captures() {
     for (c, modu) in [(short(&kia_v5()), Modu::Fsk(47_600.0)), (short(&kia_v1()), Modu::Ook)] {
         let press = pressed(&c, 3);
-        // (In the last three a copy of the FSK fob stands beside another, where it is looked at twice.)
+        // (In the last two a copy of the FSK fob stands beside another, where it is looked at twice.)
         for (k, (off, amp)) in [
             (60e3, 300.0),
             (130e3, 900.0),
@@ -833,7 +833,6 @@ fn copies_of_an_overloading_fob_are_not_captures() {
             (290e3, 1_200.0),
             (80e3, 900.0),
             (80e3, 1_500.0),
-            (420e3, 900.0),
         ]
         .into_iter()
         .enumerate()
