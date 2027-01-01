@@ -4,28 +4,10 @@
 
 //! The drivers ported from librtlsdr (e4k, fc0012, fc0013, fc2580) behind rtl-sdr-rs's [Tuner].
 
-use super::{Tuner, TunerBus, TunerInfo};
+use super::{Tuner, TunerInfo, TunerOps};
 use crate::device::Device;
 use crate::error::Result;
 use crate::TunerGain;
-
-/// A tuner driver ported from librtlsdr, at the level of librtlsdr's tuner interface
-/// (`rtlsdr_tuner_iface_t`, `rtlsdr_get_tuner_gains`); [Ported] puts it behind [Tuner].
-pub(crate) trait TunerOps: std::fmt::Debug {
-    fn info(&self) -> TunerInfo;
-    /// The gain steps, in tenths of a dB.
-    fn gains(&self) -> &'static [i32];
-    /// The tuner's clock in Hz, corrected by the PPM correction.
-    fn xtal(&self) -> u32;
-    fn set_xtal(&mut self, xtal: u32);
-    fn init(&mut self, bus: &dyn TunerBus) -> Result<()>;
-    fn exit(&mut self, bus: &dyn TunerBus) -> Result<()>;
-    fn set_freq(&mut self, bus: &dyn TunerBus, freq: u32) -> Result<()>;
-    fn set_bw(&mut self, bus: &dyn TunerBus, bw: u32) -> Result<()>;
-    /// Set a gain in tenths of a dB, as librtlsdr's `set_gain` (the E4000 takes only its steps).
-    fn set_gain(&mut self, bus: &dyn TunerBus, gain: i32) -> Result<()>;
-    fn set_gain_mode(&mut self, bus: &dyn TunerBus, manual: bool) -> Result<()>;
-}
 
 /// A librtlsdr port behind [Tuner]. A manual gain is first rounded to the nearest step, as
 /// librtlsdr's tools do (`nearest_gain`), since the E4000 refuses anything else. All four are

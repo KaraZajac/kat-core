@@ -322,4 +322,7 @@ impl TunerOps for Fc0012 {
     fn set_gain_mode(&mut self, _bus: &dyn TunerBus, _manual: bool) -> Result<()> {
         Ok(())
     }
+    fn has_auto_gain(&self) -> bool {
+        false
+    }
 }

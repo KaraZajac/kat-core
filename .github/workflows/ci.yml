@@ -53,9 +53,12 @@ jobs:
           cargo clippy -p libhackrf --locked --all-targets -- -D warnings
           cargo test -p libhackrf --locked --all-features
 
-      # The vendored RTL-SDR driver: its ported tuner drivers against librtlsdr's I2C traces.
+      # The vendored RTL-SDR driver: its ported tuner drivers against librtlsdr's I2C traces. Then without libusb,
+      # as KAT Mobile uses them.
       - name: Test the RTL-SDR driver
-        run: cargo test --locked -p rtl-sdr-rs --features rtl-sdr-rs/gpl-tuners
+        run: |
+          cargo test --locked -p rtl-sdr-rs --features rtl-sdr-rs/gpl-tuners
+          cargo test --locked -p rtl-sdr-rs --no-default-features --features rtl-sdr-rs/gpl-tuners
 
   # The core as a 32-bit program: KAT Mobile runs on 32-bit phones too (many small Android Go phones). A size that
   # does not fit 32 bits fails here. Rust brings the C library and the linker for this target.
@@ -80,6 +83,9 @@ jobs:
 
       - name: Test kat-core
         run: cargo test --locked --features testing
+
+      - name: Test the RTL-SDR tuner drivers
+        run: cargo test --locked -p rtl-sdr-rs --no-default-features --features rtl-sdr-rs/gpl-tuners
 
   # Windows x64 with MSYS2's UCRT64 environment, which packages Rust, libusb and the HackRF library: what KAT
   # is built with.

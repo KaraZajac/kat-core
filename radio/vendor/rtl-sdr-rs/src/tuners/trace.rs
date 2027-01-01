@@ -11,9 +11,8 @@ use super::e4k::E4k;
 use super::fc0012::Fc0012;
 use super::fc0013::Fc0013;
 use super::fc2580::Fc2580;
-use super::{TunerBus, TunerOps};
+use super::{probe_tuner, TunerBus, TunerKind, TunerOps};
 use crate::error::{Result, RtlsdrError};
-use crate::rtlsdr::{probe_tuner, TunerKind};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -88,7 +87,7 @@ impl TunerBus for MockBus {
     fn write(&self, addr: u8, data: &[u8]) -> Result<usize> {
         if !self.answers(addr) {
             self.line(format!("W {addr:02x}:{} nak", hex(data)));
-            return Err(RtlsdrError::Usb(rusb::Error::Pipe));
+            return Err(RtlsdrError::RtlsdrErr("Pipe error".to_string()));
         }
         self.line(format!("W {addr:02x}:{}", hex(data)));
         if let Some((&first, rest)) = data.split_first() {
@@ -104,7 +103,7 @@ impl TunerBus for MockBus {
     fn read(&self, addr: u8, buf: &mut [u8]) -> Result<usize> {
         if !self.answers(addr) {
             self.line(format!("R {addr:02x}: nak"));
-            return Err(RtlsdrError::Usb(rusb::Error::Pipe));
+            return Err(RtlsdrError::RtlsdrErr("Pipe error".to_string()));
         }
         let start = self.ptr.borrow()[usize::from(addr)];
         for (i, b) in buf.iter_mut().enumerate() {

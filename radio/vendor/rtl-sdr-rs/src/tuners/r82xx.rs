@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::{Tuner, TunerGain, TunerInfo};
+use super::{Tuner, TunerGain, TunerInfo, R820T_TUNER_INFO, R828D_TUNER_INFO};
 use crate::device::Device;
 use crate::error::Result;
 use crate::error::RtlsdrError::RtlsdrErr;
@@ -323,25 +323,6 @@ pub struct R82xx {
     is_blog_v4: bool,
     last_input_sel: Option<TunerInput>,
 }
-
-pub const R820T_TUNER_ID: &str = "r820t";
-pub const R828D_TUNER_ID: &str = "r828d";
-
-pub const R820T_TUNER_INFO: TunerInfo = TunerInfo {
-    id: R820T_TUNER_ID,
-    name: "Rafael Micro R820T",
-    i2c_addr: 0x34,
-    check_addr: 0x00,
-    check_val: 0x69,
-};
-
-pub const R828D_TUNER_INFO: TunerInfo = TunerInfo {
-    id: R828D_TUNER_ID,
-    name: "Rafael Micro R828D",
-    i2c_addr: 0x74,
-    check_addr: 0x00,
-    check_val: 0x69,
-};
 
 impl R82xx {
     pub fn new_r820t() -> R82xx {

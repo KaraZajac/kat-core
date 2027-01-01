@@ -2,7 +2,7 @@
 edition = "2021"
 name = "rtl-sdr-rs"
 version = "0.3.1"
-description = "RTL-SDR USB software defined radio library (patched for KAT: the E4000, FC0012, FC0013 and FC2580 tuners, ported from librtlsdr, behind the gpl-tuners feature; an unknown tuner is an error, not a panic)"
+description = "RTL-SDR USB software defined radio library (patched for KAT: the E4000, FC0012, FC0013 and FC2580 tuners, ported from librtlsdr, behind the gpl-tuners feature, and usable without libusb; an unknown tuner is an error, not a panic)"
 readme = "readme.md"
 keywords = ["rtl-sdr", "sdr", "radio"]
 # The crate's own files are MPL-2.0; src/tuners/{e4k,fc0012,fc0013,fc2580}.rs and
@@ -16,7 +16,10 @@ path = "src/lib.rs"
 doctest = false
 
 [features]
-default = []
+default = ["usb"]
+# Opening dongles over libusb. Without it the crate is its tuner probe and the ported tuner drivers,
+# for a program with a way of its own to the dongle (KAT Mobile, over Android's USB host API).
+usb = ["dep:byteorder", "dep:rusb"]
 # The E4000, FC0012, FC0013 and FC2580 drivers ported from librtlsdr. They are GPL-2.0-or-later:
 # a binary built with them is distributed under the GPL.
 gpl-tuners = []
@@ -24,9 +27,9 @@ disable-simd = []
 rtl_sdr_blog = []
 
 [dependencies]
-byteorder = "1"
+byteorder = { version = "1", optional = true }
 log = "0.4"
-rusb = "0.9"
+rusb = { version = "0.9", optional = true }
 
 [dev-dependencies]
 # Only the device tests (src/device/device_test.rs) use it; upstream lists it as a dependency.

@@ -9,6 +9,7 @@ pub type Result<T> = result::Result<T, RtlsdrError>;
 
 #[derive(Debug)]
 pub enum RtlsdrError {
+    #[cfg(feature = "usb")]
     Usb(rusb::Error),
     RtlsdrErr(String),
     /// No tuner this library has a driver for answered on the dongle's I2C bus (upstream panics:
@@ -16,6 +17,7 @@ pub enum RtlsdrError {
     UnknownTuner,
 }
 
+#[cfg(feature = "usb")]
 impl RtlsdrError {
     /// Returns true when the underlying USB transfer timed out.
     pub fn is_timeout(&self) -> bool {
@@ -31,6 +33,7 @@ impl RtlsdrError {
 impl fmt::Display for RtlsdrError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            #[cfg(feature = "usb")]
             RtlsdrError::Usb(err) => err.fmt(f),
             RtlsdrError::RtlsdrErr(err) => err.fmt(f),
             RtlsdrError::UnknownTuner => f.write_str("No supported tuner found"),
@@ -38,6 +41,7 @@ impl fmt::Display for RtlsdrError {
     }
 }
 
+#[cfg(feature = "usb")]
 impl From<rusb::Error> for RtlsdrError {
     fn from(e: rusb::Error) -> Self {
         RtlsdrError::Usb(e)

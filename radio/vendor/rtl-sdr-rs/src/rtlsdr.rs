@@ -2,20 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::{DirectSampleMode, TunerGain};
+use crate::{DirectSampleMode, TunerGain};
 use crate::device::{
     Device, BLOCK_SYS, BLOCK_USB, DEMOD_CTL, DEMOD_CTL_1, EEPROM_SIZE, GPD, GPO, GPOE, USB_EPA_CTL,
     USB_EPA_MAXPKT, USB_SYSCTL,
 };
 use crate::error::Result;
 use crate::error::RtlsdrError::{self, RtlsdrErr};
-use crate::tuners::r82xx::{
-    R82xx, R820T_TUNER_ID, R820T_TUNER_INFO, R828D_TUNER_ID, R828D_TUNER_INFO, R828D_XTAL_FREQ,
-    R82XX_IF_FREQ,
-};
+use crate::tuners::r82xx::{R82xx, R828D_XTAL_FREQ, R82XX_IF_FREQ};
 #[cfg(feature = "gpl-tuners")]
 use crate::tuners::{e4k, fc0012, fc0013, fc2580, Ported};
-use crate::tuners::{i2c_read_reg, NoTuner, Tuner, TunerBus, TunerInfo};
+use crate::tuners::{probe_tuner, NoTuner, Tuner, TunerKind, R820T_TUNER_ID, R828D_TUNER_ID};
 use log::{error, info, warn};
 
 const INTERFACE_ID: u8 = 0;
@@ -608,27 +605,6 @@ impl RtlSdr {
     }
 }
 
-/// The tuners there is a driver for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TunerKind {
-    R820T,
-    R828D,
-    #[cfg(feature = "gpl-tuners")]
-    E4000,
-    #[cfg(feature = "gpl-tuners")]
-    Fc0012,
-    #[cfg(feature = "gpl-tuners")]
-    Fc0013,
-    #[cfg(feature = "gpl-tuners")]
-    Fc2580,
-}
-
-impl TunerKind {
-    fn is_r82xx(self) -> bool {
-        matches!(self, TunerKind::R820T | TunerKind::R828D)
-    }
-}
-
 /// A step of opening a dongle that fails the open: its error, named in the log first (KAT's log
 /// keeps this crate's messages), so a failed open says where it failed.
 fn step<T>(what: &str, r: Result<T>) -> Result<T> {
@@ -647,54 +623,6 @@ fn eeprom_flags(eeprom: Option<&[u8; EEPROM_SIZE]>) -> (bool, bool) {
         Some(buf) => (buf[7] & 0x02 == 0, buf[7] & 0x01 != 0),
         None => (false, false),
     }
-}
-
-/// Find the tuner on the dongle's I2C bus (the I2C repeater on). The R820T and R828D are tried
-/// first, as upstream does. Then the tuners ported from librtlsdr, in librtlsdr's order: the
-/// E4000 and the FC0013; then GPIO 4 is pulsed, which resets the tuner on the dongles that need
-/// it, and the FC2580 (its id compared on 7 bits) and the FC0012 are tried; the FC0012's band
-/// filter pin, GPIO 6, becomes an output.
-pub(crate) fn probe_tuner(bus: &dyn TunerBus) -> Option<TunerKind> {
-    let found = |tuner: &TunerInfo, mask: u8| {
-        info!(
-            "Probing for the {} at I2C address {:#04x}, register {:#04x}",
-            tuner.name, tuner.i2c_addr, tuner.check_addr
-        );
-        match i2c_read_reg(bus, tuner.i2c_addr, tuner.check_addr) {
-            Some(val) => val & mask == tuner.check_val,
-            None => {
-                info!("No answer at I2C address {:#02x}", tuner.i2c_addr);
-                false
-            }
-        }
-    };
-    if found(&R820T_TUNER_INFO, 0xff) {
-        return Some(TunerKind::R820T);
-    }
-    if found(&R828D_TUNER_INFO, 0xff) {
-        return Some(TunerKind::R828D);
-    }
-    #[cfg(feature = "gpl-tuners")]
-    {
-        if found(&e4k::E4000_TUNER_INFO, 0xff) {
-            return Some(TunerKind::E4000);
-        }
-        if found(&fc0013::FC0013_TUNER_INFO, 0xff) {
-            return Some(TunerKind::Fc0013);
-        }
-        // reset tuner before probing (librtlsdr does not look at the results)
-        let _ = bus.set_gpio_output(4);
-        let _ = bus.set_gpio_bit(4, true);
-        let _ = bus.set_gpio_bit(4, false);
-        if found(&fc2580::FC2580_TUNER_INFO, 0x7f) {
-            return Some(TunerKind::Fc2580);
-        }
-        if found(&fc0012::FC0012_TUNER_INFO, 0xff) {
-            let _ = bus.set_gpio_output(fc0012::BAND_FILTER_GPIO);
-            return Some(TunerKind::Fc0012);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

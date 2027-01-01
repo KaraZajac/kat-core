@@ -24,7 +24,7 @@ tracing = "0.1"
 libhackrf = { path = "vendor/libhackrf", optional = true }
 # Vendored from rtl-sdr-rs 0.3.1: more tuners (feature gpl-tuners), and an unknown tuner is an error
 # instead of a panic.
-rtl-sdr-rs = { path = "vendor/rtl-sdr-rs", default-features = false }
+rtl-sdr-rs = { path = "vendor/rtl-sdr-rs", default-features = false, features = ["usb"] }
 # A Flipper Zero as the radio: its USB console (CDC serial). No default features: libudev (USB
 # details on Linux) would need its headers to build; the port is found under /dev/serial/by-id.
 serialport = { version = "4.10.1", default-features = false }

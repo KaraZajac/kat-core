@@ -5,8 +5,11 @@ This is [rtl-sdr-rs](https://github.com/ccostes/rtl-sdr-rs) 0.3.1 (MPL-2.0) with
 - The E4000, FC0012, FC0013 and FC2580 tuners (`src/tuners/{e4k,fc0012,fc0013,fc2580}.rs`), librtlsdr's
   drivers (rtl-sdr 2.0.3) ported to Rust, behind the `gpl-tuners` feature. They are **GPL-2.0-or-later**
   ([COPYING](COPYING)): a binary built with them is distributed under the GPL. `src/tuners/ported.rs` puts them
-  behind the crate's `Tuner`, and the probe (`probe_tuner` in `src/rtlsdr.rs`) finds them after the R820T and
+  behind the crate's `Tuner`, and the probe (`probe_tuner` in `src/tuners/probe.rs`) finds them after the R820T and
   R828D, in librtlsdr's order.
+- Without the default feature `usb` the crate is that probe and those drivers only, and needs no libusb: they work on
+  any `TunerBus`, the dongle's I2C bus and GPIO pins. KAT Mobile gives them one over Android's USB host API. What was
+  upstream's `src/lib.rs` is `src/usb.rs`.
 - The tests in `src/tuners/trace.rs` replay the scenarios of `src/tuners/testdata/*.scn` against a model of the
   tuner's registers and compare every I2C transaction with what librtlsdr's C drivers made on the same
   scenarios (`*.trace`, from `tools/tuner_trace.c`, whose header says how to remake them):
