@@ -825,7 +825,19 @@ fn noise_a_strong_fob_makes_is_not_a_capture() {
 fn copies_of_an_overloading_fob_are_not_captures() {
     for (c, modu) in [(short(&kia_v5()), Modu::Fsk(47_600.0)), (short(&kia_v1()), Modu::Ook)] {
         let press = pressed(&c, 3);
-        for (k, (off, amp)) in [(60e3, 300.0), (130e3, 900.0), (190e3, 500.0), (290e3, 1_200.0)].into_iter().enumerate() {
+        // (In the last three a copy of the FSK fob stands beside another, where it is looked at twice.)
+        for (k, (off, amp)) in [
+            (60e3, 300.0),
+            (130e3, 900.0),
+            (190e3, 500.0),
+            (290e3, 1_200.0),
+            (80e3, 900.0),
+            (80e3, 1_500.0),
+            (420e3, 900.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let iq = synth_mix(&[(&press, modu, off, amp, 20.0)], 1.0, Some(-40.0), &mut seed(k as u64));
             let bursts = run_pipeline(&iq, &Spec::live(modu, off, 30.0), c.freq);
             assert_eq!(bursts.len(), 1, "{} at {off} Hz, {amp} LSB: {:?}", c.proto, summary(&bursts));
@@ -835,8 +847,7 @@ fn copies_of_an_overloading_fob_are_not_captures() {
 }
 
 /// What is dropped under a strong fob is only what it makes itself: a second fob pressed in the middle of a long
-/// press of the first, 13 to 25 dB weaker, is received, on the LO too, where only its sides are searched. (Not
-/// always one closer to it than some 450 kHz: its bins may be counted to the strong one's.)
+/// press of the first, 13 to 25 dB weaker, is received, on the LO too, where only its sides are searched.
 #[test]
 fn a_weaker_fob_under_a_strong_one_is_received() {
     let (fsk, ook) = (short(&kia_v5()), short(&kia_v1()));
@@ -864,6 +875,150 @@ fn a_weaker_fob_under_a_strong_one_is_received() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Near a strong fob most power around a weaker one's bins is the strong one's: it was looked for on that one's
+/// carrier and dropped as a duplicate of it, or, sent on long after it, came out as a copy of it. 260 and 310 kHz to
+/// either side (two FSK fobs: 310 and 360), 13 and 22 dB weaker, pressed during the strong one's press, before it and
+/// after it. Only the two fobs come out.
+#[test]
+fn a_weaker_fob_beside_a_strong_one_is_received() {
+    let (fsk, ook, other_fsk) = (short(&kia_v5()), short(&kia_v1()), short(&ford_v0()));
+    let ms = |t: &[LevelDuration]| t.iter().map(|l| f64::from(l.duration_us)).sum::<f64>() / 1e3;
+    let mut lost = Vec::new();
+    for (strong, weak, modu, weak_modu) in [
+        (&fsk, &ook, Modu::Fsk(47_600.0), Modu::Ook),
+        (&ook, &fsk, Modu::Ook, Modu::Fsk(47_600.0)),
+        (&ook, &ook, Modu::Ook, Modu::Ook),
+        (&other_fsk, &fsk, Modu::Fsk(47_600.0), Modu::Fsk(47_600.0)),
+    ] {
+        let long = pressed(strong, 4);
+        for (k, (beside, down)) in [(-310e3f64, 13.0f64), (-260e3, 22.0), (260e3, 13.0), (310e3, 22.0)].into_iter().enumerate() {
+            // The strong press starts during the weaker one's, or ends in it, or is on all through it.
+            let (at, weak_at) = match k % 3 {
+                0 => (20.0 + 0.5 * ms(&weak.truth), 20.0),
+                1 => (20.0, 20.0 + ms(&long) - 0.5 * ms(&weak.truth)),
+                _ => (20.0, 60.0),
+            };
+            let amp = AMP * 10f64.powf(-down / 20.0);
+            // (The tones of two FSK fobs closer than that are taken for one fob's.)
+            let both_fsk = matches!((modu, weak_modu), (Modu::Fsk(_), Modu::Fsk(_)));
+            let beside = if both_fsk { beside + 50e3 * beside.signum() } else { beside };
+            let strong_at = if both_fsk { 150e3 } else { 200e3 };
+            let iq = synth_mix(
+                &[(&long, modu, strong_at, AMP, at), (&weak.truth, weak_modu, strong_at + beside, amp, weak_at)],
+                1.0,
+                None,
+                &mut seed(k as u64),
+            );
+            let bursts = run_pipeline(&iq, &Spec::live(modu, 0.0, 30.0), weak.freq);
+            let found = decoding_offsets(&bursts, weak);
+            if bursts.len() != 2 || !found.iter().any(|&o| (o as f64 - strong_at - beside).abs() < 10e3) {
+                lost.push(format!("{modu:?} over {weak_modu:?} {beside} Hz beside, {down} dB down: {:?}", summary(&bursts)));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A weaker fob held beside a strong one for longer than a burst may be: it goes on in a second burst, which does
+/// not take the first, a little stronger, for another fob on its carrier.
+#[test]
+fn a_weaker_fob_held_beside_a_strong_one_goes_on() {
+    let (strong, weak) = (short(&kia_v5()), short(&kia_v1()));
+    let ms = |t: &[LevelDuration]| t.iter().map(|l| f64::from(l.duration_us)).sum::<f64>() / 1e3;
+    let held = |c: &Case, for_ms: f64| pressed(c, (for_ms / (ms(&c.truth) + 12.0)).ceil() as usize);
+    let (first, rest) = (held(&weak, 1_800.0), held(&weak, 1_800.0));
+    let iq = synth_mix(
+        &[
+            (&held(&strong, 3_600.0), Modu::Fsk(47_600.0), 200e3, AMP, 20.0),
+            (&first, Modu::Ook, -80e3, AMP / 5.0, 170.0),
+            (&rest, Modu::Ook, -80e3, AMP / 7.0, 170.0 + ms(&first)),
+        ],
+        1.0,
+        None,
+        &mut seed(1),
+    );
+    let bursts = run_pipeline(&iq, &Spec::live(Modu::Ook, 0.0, 30.0), weak.freq);
+    let found = decoding_offsets(&bursts, &weak);
+    assert!(found.len() >= 2 && found.iter().all(|&o| (o + 80e3).abs() < 10e3), "{found:?} in {:?}", summary(&bursts));
+}
+
+/// What stands beside a strong fob and comes from it is no second fob: a line of its spectrum that comes out of the
+/// noise in some of its pulses only, so that it is not plainly keyed with it (as of an HCS362 remote, 300 kHz off).
+/// It is never there while that fob, keyed on and off, is off; of an FSK fob it stands on one of the two tones.
+#[test]
+fn a_line_beside_a_strong_fob_is_not_a_capture() {
+    for (c, modu) in [(short(&kia_v1()), Modu::Ook), (short(&kia_v5()), Modu::Fsk(47_600.0))] {
+        let press = pressed(&c, 3);
+        for (k, (beside, down)) in [(-310e3, 24.0), (-270e3, 30.0), (280e3, 27.0), (330e3, 33.0)].into_iter().enumerate() {
+            let mut rng = seed(40 + k as u64);
+            // Runs of a few pulses there and a few not.
+            let mut there = true;
+            let line: Vec<LevelDuration> = press
+                .iter()
+                .map(|l| {
+                    there ^= l.level && rng.uniform() < 0.15;
+                    LevelDuration::new(l.level && there, l.duration_us)
+                })
+                .collect();
+            let amp = AMP * 10f64.powf(-down / 20.0);
+            let iq = synth_mix(
+                &[(&press, modu, 200e3, AMP, 20.0), (&line, Modu::Ook, 200e3 + beside, amp, 20.0)],
+                0.6,
+                None,
+                &mut rng,
+            );
+            let bursts = run_pipeline(&iq, &Spec::live(modu, 0.0, 30.0), c.freq);
+            assert_eq!(bursts.len(), 1, "{modu:?}, line {beside} Hz beside, {down} dB down: {:?}", summary(&bursts));
+            assert!(burst_decodes(&bursts, &c), "{:?}", summary(&bursts));
+        }
+    }
+    // With both tones of an FSK fob it is there all the time, with that one's pulses. It comes out of the noise a while
+    // after the fob has come on, and goes before it does.
+    let c = short(&kia_v5());
+    let press = pressed(&c, 3);
+    let some = press.len() / 5;
+    let late = press[..some].iter().map(|l| f64::from(l.duration_us)).sum::<f64>() / 1e3;
+    for (beside, down) in [(-300e3, 20.0f64), (-280e3, 26.0), (280e3, 20.0), (300e3, 26.0), (330e3, 20.0)] {
+        let amp = AMP * 10f64.powf(-down / 20.0);
+        let line = &press[some..press.len() - some];
+        let iq = synth_mix(
+            &[(&press, Modu::Fsk(47_600.0), 200e3, AMP, 20.0), (line, Modu::Fsk(47_600.0), 200e3 + beside, amp, 20.0 + late)],
+            0.6,
+            None,
+            &mut seed(7),
+        );
+        let bursts = run_pipeline(&iq, &Spec::live(Modu::Fsk(47_600.0), 0.0, 30.0), c.freq);
+        assert_eq!(bursts.len(), 1, "both tones, {beside} Hz beside, {down} dB down: {:?}", summary(&bursts));
+    }
+}
+
+/// The clicks of a fob switched on and off hard reach over the channel of a weaker one 200 kHz away, each short but
+/// several times as strong as that one. They must not pull its frequency, on which it may be sent again.
+#[test]
+fn clicks_of_a_strong_fob_do_not_pull_a_weaker_one() {
+    let weak = short(&kia_v1());
+    for (k, beside) in [-205e3, -190e3, 200e3].into_iter().enumerate() {
+        let mut rng = seed(70 + k as u64);
+        // Short pulses, so a click every 300 µs.
+        let fast: Vec<LevelDuration> = (0..1_400)
+            .map(|n| LevelDuration::new(n % 2 == 0, if rng.uniform() < 0.5 { 200 } else { 400 }))
+            .collect();
+        let iq = synth_mix(
+            &[(&fast, Modu::Ook, 200e3, AMP, 20.0), (&weak.truth, Modu::Ook, 200e3 + beside, AMP / 16.0, 50.0)],
+            0.8,
+            None,
+            &mut rng,
+        );
+        let bursts = run_pipeline(&iq, &Spec::live(Modu::Ook, 0.0, 30.0), weak.freq);
+        let found = decoding_offsets(&bursts, &weak);
+        assert!(
+            found.len() == 1 && (f64::from(found[0]) - 200e3 - beside).abs() < 10e3,
+            "{beside} Hz beside: {:?}",
+            summary(&bursts)
+        );
+    }
 }
 
 /// The pipeline is rate-aware: rtl_sdr's 2.048 and 2.4 MS/s decode like 2 MS/s.
