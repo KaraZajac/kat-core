@@ -3,7 +3,10 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
-## [Unreleased]
+## [2.5.2] - 2026-12-31
+
+What a strong key does to the receiver: its echoes are no signals of their own, and a weaker key beside it is received. The
+decoders are as in 2.5.1.
 
 ### Added
 
