@@ -74,7 +74,7 @@ pub fn is_from_rtl_433(decoder: &str) -> bool {
 }
 
 /// Names whose page is not called like them.
-const PAGES: [(&str, &str); 28] = [
+const PAGES: [(&str, &str); 30] = [
     ("Suzuki V0", "kia_v0"),
     ("Honda V0", "kia_v0"),
     ("MARELLI", "fiat_marelli"),
@@ -103,6 +103,8 @@ const PAGES: [(&str, &str); 28] = [
     ("Audiovox-PROOE3B", "audiovox_pro_oe3b"),
     ("MIC6SC2-CarRemote", "mic6sc2"),
     ("RojaFlex-Remote", "rojaflex"),
+    ("BMW Keyless Call", "keyless_call"),
+    ("Ford Keyless Call", "keyless_call"),
 ];
 
 /// The page about the protocol of this name in KAT's documentation (its file there, without `.md`).

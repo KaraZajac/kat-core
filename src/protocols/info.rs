@@ -229,6 +229,8 @@ pub static ALL: &[&ProtocolInfo] = &[
     &super::gm_rfa::INFO,
     &super::isuzu_rolling::INFO,
     &super::isuzu_static::INFO,
+    &super::keyless_call::INFO,
+    &super::keyless_call::FORD_INFO,
     &super::suzuki_ts002::INFO,
     &super::opel_rolling::INFO,
     &super::renault_one_button::INFO,
@@ -349,6 +351,7 @@ pub(super) const NO_CHECKSUM: &[&str] = &[
     "VAG Polo",
     // KAT's own decoders whose frames carry no check (structural gates decide emission).
     "Kia Denso", "GM RFA", "Isuzu Rolling", "Isuzu Static", "PSA 2-Button", "VW-1", "HT680",
+    "BMW Keyless Call",
 ];
 
 /// Whether a decode shown as `name`, with `bits` bits and `extra`, had a check at all.

@@ -3,6 +3,18 @@
 All notable changes to kat-core are documented here. What changed before it was a library of its own is in
 [KAT's changelog](https://github.com/KaraZajac/KAT/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **BMW Keyless Call and Ford Keyless Call** (read only): the call a car with keyless entry sends to find its key, from
+  recordings of a 2019 BMW 7 Series and a 2018 Ford Raptor. The car calls on 125 kHz, which neither a HackRF nor an RTL-SDR
+  nor a Flipper's radio receives; these recordings have it from a device that passed it on by radio near 869.5 MHz, as a
+  keyless relay does. The BMW's call has the car's ID and a challenge, ten bytes in all. It has no checksum, so it is listed
+  with its numbers only if every edge of it was seen, in one of its two sends or the other, and else as `[incomplete]`. Three
+  of the nine BMW calls are whole. None of the Ford's is, so the reading of its seven bytes was tested on made-up calls only.
+  KAT has no encoder for either. `protocols::is_car_call` tells a program that a signal is a car's and not a key's.
+
 ## [2.5.2] - 2026-12-31
 
 What a strong key does to the receiver: its echoes are no signals of their own, and a weaker key beside it is received. The
