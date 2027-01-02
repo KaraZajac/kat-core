@@ -100,9 +100,9 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     presets: &[&FM476],
 };
 
-/// The Ford's form, which the same decoder reads.
+/// The Ford's form has a decoder entry of its own ([KeylessCallDecoder::ford]).
 pub(super) const FORD_INFO: ProtocolInfo =
-    ProtocolInfo { name: FORD, encryption: "The car's ID, no challenge", make: "Ford", ..INFO };
+    ProtocolInfo { name: FORD, decoder: FORD, encryption: "The car's ID, no challenge", make: "Ford", ..INFO };
 
 /// One step, half a bit: 16 periods of 125 kHz (127.9 µs in the recordings).
 const STEP: f64 = 128.0;
@@ -187,7 +187,6 @@ impl Reading {
         DecodedSignal {
             serial: Some(number(&bits[..32]) as u32),
             extra: (!rest.is_empty()).then(|| number(rest)),
-            protocol_display_name: (self.form.name != BMW).then(|| self.form.name.to_string()),
             ..DecodedSignal::new(number(data), bits.len())
         }
     }
@@ -244,7 +243,9 @@ fn read(pulses: &[(bool, u32)]) -> Option<Reading> {
             rises.push(Rise { at, gap: us, tone });
         }
     }
-    (0..rises.len()).rev().find_map(|mark| read_behind(&rises, mark, at))
+    // From the first mark on: where gaps are lost, a double gap in the bytes of a BMW's call can pass for the
+    // mark of a Ford's.
+    (0..rises.len()).find_map(|mark| read_behind(&rises, mark, at))
 }
 
 /// The call whose last mark ends with the gap `rises[mark]`, and whose last tone ends at `end`.
@@ -352,8 +353,9 @@ struct First {
     reported: bool,
 }
 
-/// Reads the calls of both cars. See the module comment.
+/// Reads the calls of one of the two cars. See the module comment.
 pub struct KeylessCallDecoder {
+    form: &'static Form,
     /// The pulses since the last pause.
     pulses: Vec<(bool, u32)>,
     /// It outlives [Self::reset], which follows every frame: the second send can be a frame of its own.
@@ -361,8 +363,17 @@ pub struct KeylessCallDecoder {
 }
 
 impl KeylessCallDecoder {
-    pub fn new() -> Self {
-        Self { pulses: Vec::new(), first: None }
+    pub fn bmw() -> Self {
+        Self { form: &FORMS[0], pulses: Vec::new(), first: None }
+    }
+
+    pub fn ford() -> Self {
+        Self { form: &FORMS[1], ..Self::bmw() }
+    }
+
+    /// The call of this decoder's car that the pulses so far are.
+    fn read(&mut self) -> Option<Reading> {
+        read(&std::mem::take(&mut self.pulses)).filter(|send| send.form.name == self.form.name)
     }
 
     /// A send that ended `ago` µs ago: what is to be reported now.
@@ -392,7 +403,7 @@ impl KeylessCallDecoder {
 /// Whether what is listed as `protocol` is sent by a car, and not by its key or any other remote: the call of a
 /// car with keyless entry, whole or incomplete.
 pub fn is_car_call(protocol: &str) -> bool {
-    super::info::lookup(protocol).is_some_and(|i| i.decoder == BMW)
+    super::info::lookup(protocol).is_some_and(|i| FORMS.iter().any(|f| f.name == i.name))
 }
 
 /// The BMW call's 80 bits as hex digits: `data` and the 16 bits in `extra`.
@@ -400,19 +411,13 @@ pub(super) fn frame_hex(data: u64, extra: u64) -> (String, usize) {
     (format!("{data:016X}{extra:04X}"), 80)
 }
 
-impl Default for KeylessCallDecoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ProtocolDecoder for KeylessCallDecoder {
     fn name(&self) -> &'static str {
-        BMW
+        self.form.name
     }
 
     fn timing(&self) -> ProtocolTiming {
-        ProtocolTiming { te_short: STEP as u32, te_long: 2 * STEP as u32, te_delta: 54, min_count_bit: 56 }
+        ProtocolTiming { te_short: STEP as u32, te_long: 2 * STEP as u32, te_delta: 54, min_count_bit: 8 * self.form.bytes }
     }
 
     /// Where the recordings were made; the car itself calls on 125 kHz.
@@ -430,7 +435,7 @@ impl ProtocolDecoder for KeylessCallDecoder {
             first.ago += us;
         }
         if !level && duration_us >= PAUSE_US {
-            return match read(&std::mem::take(&mut self.pulses)) {
+            return match self.read() {
                 Some(send) => self.sent(send, us).or_else(|| self.waited(SECOND_US)),
                 None => self.waited(SECOND_US),
             };
@@ -448,7 +453,7 @@ impl ProtocolDecoder for KeylessCallDecoder {
     /// The input ended with a call, or in the pause behind it, or while one waits for its second send.
     fn flush(&mut self) -> Option<DecodedSignal> {
         self.pulses.pop_if(|last| !last.0);
-        let last = read(&std::mem::take(&mut self.pulses)).and_then(|send| self.sent(send, 1));
+        let last = self.read().and_then(|send| self.sent(send, 1));
         last.or_else(|| self.waited(0))
     }
 
@@ -532,8 +537,17 @@ mod tests {
         out.into_iter().map(|(level, us)| LevelDuration::new(level, us as u32)).collect()
     }
 
-    fn decode(pulses: &[LevelDuration]) -> Vec<DecodedSignal> {
-        let mut d = KeylessCallDecoder::new();
+    /// What the decoder of `name`'s car reads. The other car's reads nothing of it.
+    fn decode(name: &str, pulses: &[LevelDuration]) -> Vec<DecodedSignal> {
+        let (own, other) = match name {
+            BMW => (KeylessCallDecoder::bmw(), KeylessCallDecoder::ford()),
+            _ => (KeylessCallDecoder::ford(), KeylessCallDecoder::bmw()),
+        };
+        assert!(all(other, pulses).is_empty(), "the other car's");
+        all(own, pulses)
+    }
+
+    fn all(mut d: KeylessCallDecoder, pulses: &[LevelDuration]) -> Vec<DecodedSignal> {
         let mut out = Vec::new();
         for p in pulses {
             if let Some(s) = d.feed(p.level, p.duration_us) {
@@ -567,18 +581,18 @@ mod tests {
     fn reads_a_call_of_each_car() {
         let bmw = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0xED]; // made up, as all in these tests
         for late in [0, 20, 60] {
-            let got = decode(&heard(&steps(form(BMW), &bmw), |_| late));
+            let got = decode(BMW, &heard(&steps(form(BMW), &bmw), |_| late));
             assert_eq!(got.len(), 1, "{got:?}");
             let d = &got[0];
             assert_eq!((d.serial, d.data, d.extra, d.data_count_bit), (Some(0x1234_5678), 0x1234_5678_9ABC_DEF0, Some(0x0FED), 80));
             assert_eq!(d.protocol_display_name, None);
             assert_eq!(frame_hex(d.data, d.extra.unwrap()), ("123456789ABCDEF00FED".to_string(), 80));
 
-            let got = decode(&heard(&steps(form(FORD), &bmw[..7]), |_| late));
+            let got = decode(FORD, &heard(&steps(form(FORD), &bmw[..7]), |_| late));
             assert_eq!(got.len(), 1, "{got:?}");
             let d = &got[0];
             assert_eq!((d.serial, d.data, d.extra, d.data_count_bit), (Some(0x1234_5678), 0x0012_3456_789A_BCDE, None, 56));
-            assert_eq!(d.protocol_display_name.as_deref(), Some(FORD));
+            assert_eq!(d.protocol_display_name, None);
         }
     }
 
@@ -590,7 +604,7 @@ mod tests {
                 for end in 0..=255u8 {
                     let mut bytes = vec![fill; f.bytes];
                     bytes[f.bytes - 1] = end;
-                    let got = decode(&heard(&steps(f, &bytes), |_| 40));
+                    let got = decode(f.name, &heard(&steps(f, &bytes), |_| 40));
                     assert_eq!(got.iter().map(bytes_of).collect::<Vec<_>>(), [Some(bytes)], "{}", f.name);
                 }
             }
@@ -611,9 +625,8 @@ mod tests {
             let pulses = heard(&steps(f, &bytes), |n| {
                 (base + if n == 1 { after_short } else { 0 } + dice.from(-13, 14)).clamp(0, 185)
             });
-            let got = decode(&pulses);
+            let got = decode(f.name, &pulses);
             assert!(got.len() <= 1);
-            assert!(got.iter().all(|d| d.protocol_display_name.as_deref().unwrap_or(BMW).starts_with(f.name)), "the other car's");
             let result = got.first().map(bytes_of);
             if let Some(Some(read)) = &result {
                 assert_eq!(read, &bytes, "{} read wrong at {base} + {after_short} µs", f.name);
@@ -633,6 +646,22 @@ mod tests {
         assert!(n(true, "incomplete") > 20 * n(true, "nothing"), "a call is seen for what it is: {tally:?}");
     }
 
+    /// However many gaps are lost, a call is seen for a call, and for that of its own car ([decode] asks the
+    /// other car's decoder too).
+    #[test]
+    fn a_call_is_its_own_cars() {
+        let mut dice = Dice(0x3C79_AC49_2BA7_B653);
+        for round in 0..30_000 {
+            let f = &FORMS[round % 2];
+            let bytes = dice.bytes(f.bytes);
+            let lost = [4, 10, 25][round % 3];
+            let pulses = heard(&steps(f, &bytes), |_| if dice.from(0, 100) < lost { 100 } else { 40 });
+            let got = decode(f.name, &pulses);
+            assert_eq!(got.len(), 1, "{} {bytes:02X?}", f.name);
+            assert!(bytes_of(&got[0]).is_none_or(|b| b == bytes));
+        }
+    }
+
     /// Two sends, 150 ms from the end of the first to the start of the second.
     fn both(first: Vec<LevelDuration>, mut second: Vec<LevelDuration>) -> Vec<LevelDuration> {
         second[0].duration_us = 150_000;
@@ -650,10 +679,8 @@ mod tests {
             let call = steps(form(BMW), &bytes);
             let mut send = || heard(&call, |_| if dice.from(0, 100) < 4 { 100 } else { 40 });
             let (first, second) = (send(), send());
-            let first_is_whole = decode(&first).iter().any(|d| bytes_of(d).is_some());
-            let got = decode(&both(first, second));
-            assert!(got.iter().all(|d| d.protocol_display_name.as_deref() != Some(FORD_INCOMPLETE)), "the other car's");
-            let got: Vec<Option<Vec<u8>>> = got.iter().map(bytes_of).collect();
+            let first_is_whole = decode(BMW, &first).iter().any(|d| bytes_of(d).is_some());
+            let got: Vec<Option<Vec<u8>>> = decode(BMW, &both(first, second)).iter().map(bytes_of).collect();
             assert!(got.iter().flatten().all(|b| *b == bytes));
             assert_eq!(got.len(), if first_is_whole { 2 } else { 1 }, "a first send with lost gaps is no frame of its own");
             alone += usize::from(first_is_whole);
@@ -671,7 +698,7 @@ mod tests {
             two[..5].copy_from_slice(&one[..5]); // the same car
             let mut send = |bytes: &[u8]| heard(&steps(form(BMW), bytes), |_| if dice.from(0, 100) < 10 { 100 } else { 40 });
             let (first, second) = (send(&one), send(&two));
-            for read in decode(&both(first, second)).iter().filter_map(bytes_of) {
+            for read in decode(BMW, &both(first, second)).iter().filter_map(bytes_of) {
                 assert!(read == one || read == two);
             }
         }
@@ -683,11 +710,11 @@ mod tests {
     fn a_call_sent_once_is_listed_too() {
         let bytes = [0x5A, 0xC3, 0x19, 0xE0, 0x4B, 0x86, 0x2D, 0xF1, 0x70, 0x9E];
         let mut pulses = heard(&steps(form(BMW), &bytes), |_| 110);
-        assert_eq!(decode(&pulses).len(), 1, "at the end of the input");
+        assert_eq!(decode(BMW, &pulses).len(), 1, "at the end of the input");
         for _ in 0..60 {
             pulses.extend([(false, 9_000), (true, 60)].map(|(level, us)| LevelDuration::new(level, us)));
         }
-        let mut d = KeylessCallDecoder::new();
+        let mut d = KeylessCallDecoder::bmw();
         let mut us = 0;
         let end = pulses.iter().position(|p| p.duration_us > 3_300 && p.duration_us < 4_000).unwrap();
         for (k, p) in pulses.iter().enumerate() {
@@ -737,7 +764,7 @@ mod tests {
             let first = call.len() - 16 * f.bytes;
             let at = dice.from(first as i64, call.len() as i64 - 2) as usize;
             call[at] = !call[at];
-            for d in decode(&heard(&call, |_| 30)) {
+            for d in decode(f.name, &heard(&call, |_| 30)) {
                 assert_eq!(bytes_of(&d), None, "half bit {} of {} turned in {bytes:02X?}", at - first, call.len() - first);
                 incomplete += 1;
             }
@@ -750,7 +777,7 @@ mod tests {
     #[test]
     fn noise_is_no_call() {
         let mut dice = Dice(0x8EBC_6AF0_9C88_C6E3);
-        let mut d = KeylessCallDecoder::new();
+        let mut decoders = [KeylessCallDecoder::bmw(), KeylessCallDecoder::ford()];
         for k in 0..2_000_000u32 {
             let level = k % 2 == 0;
             let us = match (k / 50_000 % 4, level) {
@@ -761,7 +788,9 @@ mod tests {
                 _ => 128 * dice.from(1, 4) + dice.from(-20, 21),
             };
             let us = if k % 300 == 299 { 3_500 } else { us };
-            assert!(d.feed(level, us as u32).is_none(), "pulse {k}");
+            for d in &mut decoders {
+                assert!(d.feed(level, us as u32).is_none(), "pulse {k}");
+            }
         }
     }
 
@@ -779,7 +808,8 @@ mod tests {
                 assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), [listed], "turned: {turned}");
                 let info = super::super::protocol_info(listed).unwrap();
                 assert_eq!((info.name, info.make), (f, if f == BMW { "BMW" } else { "Ford" }));
-                assert_eq!(reg.get(listed).unwrap().name(), BMW);
+                assert_eq!(reg.get(listed).unwrap().name(), f);
+                assert_eq!(reg.get(listed).unwrap().timing().min_count_bit, 8 * form(f).bytes);
                 assert!(is_car_call(listed));
             }
         }
@@ -813,9 +843,7 @@ mod tests {
                 .flat_map(|l| l.split_whitespace().map(|v| v.parse::<i64>().unwrap()).collect::<Vec<_>>())
                 .map(|v| LevelDuration::new(v > 0, v.unsigned_abs() as u32))
                 .collect();
-            for d in decode(&pulses) {
-                let car = if file.starts_with("bmw") { BMW } else { FORD };
-                assert!(d.protocol_display_name.as_deref().unwrap_or(BMW).starts_with(car), "{file}: another car's");
+            for d in decode(if file.starts_with("bmw") { BMW } else { FORD }, &pulses) {
                 let whole = bytes_of(&d).is_some();
                 if whole {
                     cars.insert(d.serial);

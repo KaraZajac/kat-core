@@ -351,7 +351,7 @@ pub(super) const NO_CHECKSUM: &[&str] = &[
     "VAG Polo",
     // KAT's own decoders whose frames carry no check (structural gates decide emission).
     "Kia Denso", "GM RFA", "Isuzu Rolling", "Isuzu Static", "PSA 2-Button", "VW-1", "HT680",
-    "BMW Keyless Call",
+    "BMW Keyless Call", "Ford Keyless Call",
 ];
 
 /// Whether a decode shown as `name`, with `bits` bits and `extra`, had a check at all.
